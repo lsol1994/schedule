@@ -23,7 +23,7 @@
 <script>
 // ─── 앱 버전 / 새 버전 감지 ───
 // 배포마다 이 값과 저장소 루트의 version.txt를 같은 값으로 올려야 함 (한쪽만 바꾸면 새 버전 감지가 안 됨)
-const APP_BUILD = '26_12_10_08';
+const APP_BUILD = '26_12_10_09';
 function checkForNewVersion() {
   fetch('version.txt?t=' + Date.now(), { cache: 'no-store' })
     .then(function (r) { return r.ok ? r.text() : null; })
@@ -786,7 +786,8 @@ const LEAVE_SEED = {
 function getLeaveData(member, year) {
   const own = member && member.leave && member.leave[String(year)];
   if (own) {
-    return { ...own, plan: arr12(own.plan), actual: arr12(own.actual), cutoffMonth: Number(own.cutoffMonth) || 0, source: "upload" };
+    const base = own.base === null || own.base === undefined || own.base === "" ? null : Number(own.base);
+    return { ...own, base, plan: arr12(own.plan), actual: arr12(own.actual), cutoffMonth: Number(own.cutoffMonth) || 0, source: "upload" };
   }
   const seed = ACTIVE_SITE.id === "hq" ? LEAVE_SEED[year] : null;
   const p = seed && member && seed.people[member.name];
@@ -943,7 +944,8 @@ function computeLeaveSummary(member, year, schedules, holidayMap, refDate) {
     ld,
     monthly,
     used,
-    remaining: ld ? Math.round((ld.base - used) * 10) / 10 : null,
+    hasBalance: !!(ld && ld.base !== null && ld.base !== undefined),
+    remaining: ld && ld.base !== null && ld.base !== undefined ? Math.round((ld.base - used) * 10) / 10 : null,
   };
 }
 
@@ -951,12 +953,115 @@ function computeLeaveSummary(member, year, schedules, holidayMap, refDate) {
 function normText(v) {
   return v === null || v === undefined ? "" : String(v).replace(/\s+/g, "");
 }
+// ---- 회사 연차사용대장(지점별 'YYYY년 연차사용대장' 파일) ----
+// 사원명 + 'YYYY년 연차' 월별 사용 + '연차사용'(발생/사용/미사용 누적). 미사용 연차(기준일 시점 잔여)를 기준으로,
+// 이후 달은 팀 스케쥴 연차/반차를 더하거나 빼서 잔여를 이어간다.
+function excelDateOf(v) {
+  if (v instanceof Date) return v;
+  if (typeof v === "number" && v > 40000 && v < 60000) {
+    const d = new Date(Math.round((v - 25569) * 86400000));
+    return new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+  }
+  return null;
+}
+function parseLeaveLedgerSheet(aoa, sheetName) {
+  const headerIdx = aoa.findIndex((row, i) => i < 10 && (row || []).some((v) => normText(v) === "사원명"));
+  if (headerIdx < 0) return null;
+  const header = aoa[headerIdx] || [];
+  const sub = aoa[headerIdx + 1] || [];
+  const useCol = header.findIndex((v) => normText(v) === "연차사용");
+  if (useCol < 0) return null;
+  const subUse = [0, 1, 2].map((k) => normText(sub[useCol + k]));
+  if (!subUse[0].includes("발생") || !subUse[1].includes("사용") || !subUse[2].includes("미사용")) return null;
+  // 올해 그룹 = 연차사용 바로 왼쪽의 'YYYY년 연차' (연도 표기가 틀린 시트도 있어 기준일 연도를 우선)
+  let yearCol = -1;
+  for (let c = useCol - 1; c >= 0; c--) {
+    if (/^\d{4}년연차$/.test(normText(header[c]))) {
+      yearCol = c;
+      break;
+    }
+  }
+  if (yearCol < 0) return null;
+  let refDate = null;
+  for (let r = 0; r < headerIdx; r++) {
+    (aoa[r] || []).forEach((v) => {
+      const d = excelDateOf(v);
+      if (d && !refDate) refDate = d;
+    });
+  }
+  const year = refDate ? refDate.getFullYear() : Number(normText(header[yearCol]).slice(0, 4));
+  // 월 열: 1~12. A/B 시트는 한 달이 '발생/사용' 두 칸이라 '사용' 칸을 쓴다.
+  const sub2 = aoa[headerIdx + 2] || [];
+  const pairMode = normText(sub2[yearCol]) === "발생";
+  const monthCols = new Array(12).fill(-1);
+  for (let c = yearCol; c < useCol; c++) {
+    const n = toNum(sub[c]);
+    if (n && Number.isInteger(n) && n >= 1 && n <= 12 && monthCols[n - 1] < 0) monthCols[n - 1] = pairMode ? c + 1 : c;
+  }
+  if (monthCols.every((c) => c < 0)) return null;
+  const col = (label) => header.findIndex((v) => normText(v) === label);
+  const nameCol = col("사원명");
+  const branchCol = col("지점");
+  const deptCol = col("부서명");
+  const titleCol = col("직급");
+  const people = [];
+  let lastMonth = 0;
+  for (let r = headerIdx + (pairMode ? 3 : 2); r < aoa.length; r++) {
+    const row = aoa[r] || [];
+    const name = row[nameCol];
+    if (!name || normText(name) === "") continue;
+    if (normText(name) === "사원명") {
+      // 아래쪽에 다른 연도 표가 이어지면 거기서 멈춘다
+      if (normText(row[yearCol]) !== normText(header[yearCol])) break;
+      continue;
+    }
+    const accrued = toNum(row[useCol]);
+    const usedTotal = toNum(row[useCol + 1]);
+    const remainRaw = toNum(row[useCol + 2]);
+    if (accrued === null && remainRaw === null) continue;
+    const remain = remainRaw !== null ? remainRaw : (accrued || 0) - (usedTotal || 0);
+    const actual = monthCols.map((c) => (c >= 0 ? toNum(row[c]) || 0 : 0));
+    monthCols.forEach((c, i) => {
+      if (c >= 0 && toNum(row[c]) !== null && i + 1 > lastMonth) lastMonth = i + 1;
+    });
+    people.push({
+      name: String(name).trim(),
+      branch: branchCol >= 0 && row[branchCol] ? String(row[branchCol]).trim() : "",
+      deptName: deptCol >= 0 && row[deptCol] ? String(row[deptCol]).trim() : "",
+      title: titleCol >= 0 && row[titleCol] ? String(row[titleCol]).trim() : "",
+      accrued: accrued === null ? null : accrued,
+      usedTotal: usedTotal || 0,
+      remain,
+      actual,
+    });
+  }
+  if (people.length === 0) return null;
+  const cutoff = refDate && refDate.getFullYear() === year ? refDate.getMonth() + 1 : lastMonth;
+  people.forEach((p) => {
+    // 연초 잔여 = 기준일 잔여 + 올해 기준월까지 쓴 것 → 기준월 말 잔여가 대장의 미사용 연차와 같아진다
+    const usedYear = p.actual.slice(0, cutoff).reduce((a, b) => a + b, 0);
+    p.base = Math.round((p.remain + usedYear) * 10) / 10;
+  });
+  const basis = refDate ? `기준일 ${refDate.getFullYear()}.${pad(refDate.getMonth() + 1)}.${pad(refDate.getDate())}` : `${cutoff}월까지 입력`;
+  return { kind: "ledger", year, sheetName, basis, cutoff, people };
+}
 function parseLeaveWorkbook(workbook) {
   const results = [];
+  // 같은 파일에 'YYYY년 M월 실적' 시트가 있으면 연차 시트 실적도 그 달까지로 본다(그 뒤 달에 미리 적힌 값은 무시)
+  const silMonths = {};
+  workbook.SheetNames.forEach((n) => {
+    const mm = String(n).match(/(\d{4})\s*년\s*(\d{1,2})\s*월\s*실적/);
+    if (mm) silMonths[mm[1]] = Math.max(silMonths[mm[1]] || 0, Number(mm[2]));
+  });
   workbook.SheetNames.forEach((sheetName) => {
     const ws = workbook.Sheets[sheetName];
     if (!ws) return;
     const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
+    const ledger = parseLeaveLedgerSheet(aoa, sheetName);
+    if (ledger) {
+      results.push(ledger);
+      return;
+    }
     let title = "";
     let basis = "";
     for (let r = 0; r < Math.min(aoa.length, 5); r++) {
@@ -1036,16 +1141,18 @@ function parseLeaveWorkbook(workbook) {
       } else if (baseCol >= 0 && toNum(row[baseCol]) !== null) {
         base = toNum(row[baseCol]);
       }
-      if (base === null) continue; // 발생/잔여 정보가 없는 사람은 제외
       const actualRaw = actualCols.map((c) => (c >= 0 ? toNum(row[c]) : null));
+      const planRaw = planCols.map((c) => (c >= 0 ? toNum(row[c]) : null));
+      // 발생/잔여 칸이 없어도(현장 양식) 월별 계획·실적이 있으면 가져온다 — 잔여는 회사 연차사용대장으로 채운다
+      if (base === null && actualRaw.every((v) => v === null) && planRaw.every((v) => v === null)) continue;
       people.push({
         name: String(name).trim(),
         title: titleCol >= 0 && row[titleCol] ? String(row[titleCol]).trim() : "",
         dept: deptLabel || defaultDept(),
         accrued,
         usedBefore: usedBefore || 0,
-        base: Math.round(base * 10) / 10,
-        plan: planCols.map((c) => (c >= 0 ? toNum(row[c]) || 0 : 0)),
+        base: base === null ? null : Math.round(base * 10) / 10,
+        plan: planRaw.map((v) => v || 0),
         actualRaw,
       });
     }
@@ -1059,18 +1166,132 @@ function parseLeaveWorkbook(workbook) {
       p.actual = p.actualRaw.map((v) => v || 0);
       delete p.actualRaw;
     });
-    results.push({ year, sheetName, basis: [title.trim(), basis].filter(Boolean).join(" · "), people });
+    const fileCut = silMonths[String(year)] || 0;
+    results.push({ year, sheetName, basis: [title.trim(), basis].filter(Boolean).join(" · "), people, ...(fileCut ? { cutoff: fileCut } : {}) });
   });
   return results;
 }
 
 // 팀 스케쥴에 없는 사람도 반영 때 팀원으로 추가되므로, 시트의 모든 사람 기준으로 정한다.
 function leaveCutoffFor(sheet) {
+  if (sheet.kind === "ledger" || sheet.cutoff) return sheet.cutoff;
   let cut = 0;
   sheet.people.forEach((p) => {
     if (p.lastMonth > cut) cut = p.lastMonth;
   });
   return cut;
+}
+
+// 연차사용대장 사람 ↔ 팀원 매칭: 이름이 같으면 그 사람. 같은 이름이 여러 지점에 있으면 팀원 부서(점)와 지점이 같은 사람.
+// 대장에 '이소연A'처럼 동명이인 구분 글자가 붙어 있으면, 대장에 '이소연'이 따로 없을 때만 팀원 '이소연'과 맞춘다.
+// 휴무표 연차 시트의 이름 → 팀원 이름. '이소연A'처럼 구분 글자가 붙은 이름은 같은 시트에 '이소연'이 없고 팀원에 '이소연'이 있으면 그 사람.
+function resolveSheetName(members, name, sheetNames) {
+  if (members.some((m) => m.name === name)) return name;
+  const base = name.replace(/[A-Za-z]+$/, "");
+  if (base !== name && !sheetNames.has(base) && members.some((m) => m.name === base)) return base;
+  return name;
+}
+function matchLedgerPeople(members, preview) {
+  const ledgerPeople = preview.filter((sh) => sh.kind === "ledger").flatMap((sh) => sh.people.map((p) => ({ p, year: sh.year })));
+  const allNames = new Set(ledgerPeople.map((x) => x.p.name));
+  const byPerson = new Map();
+  const matched = [];
+  const ambiguous = [];
+  const dropSuffix = (n) => n.replace(/[A-Za-z]+$/, "");
+  members.forEach((m) => {
+    let cands = ledgerPeople.filter((x) => x.p.name === m.name);
+    if (cands.length === 0) cands = ledgerPeople.filter((x) => dropSuffix(x.p.name) === m.name && x.p.name !== m.name && !allNames.has(m.name));
+    if (cands.length === 0) return;
+    // 연도별로 한 명씩
+    const years = [...new Set(cands.map((x) => x.year))];
+    years.forEach((y) => {
+      let c = cands.filter((x) => x.year === y);
+      if (c.length > 1) {
+        const dept = normText(memberDept(m));
+        const sameBranch = c.filter((x) => normText(x.p.branch) === dept);
+        if (sameBranch.length >= 1) c = sameBranch.slice(0, 1);
+      }
+      if (c.length !== 1) {
+        ambiguous.push(m.name);
+        return;
+      }
+      byPerson.set(c[0].p, m.id);
+      matched.push({ member: m, person: c[0].p, year: y });
+    });
+  });
+  return { byPerson, matched, ambiguous };
+}
+
+// 연차 반영(순수 계산)
+// - 휴무표의 연차 시트: 없는 사람은 팀원으로 추가, 월별 계획·실적(+ 발생/잔여가 있으면 그 값) 저장
+// - 회사 연차사용대장: 팀원 관리에 있는 사람만 반영(대장에는 다른 직원이 많다). 대장 값이 기준이라 그 달까지 실적·잔여를 덮어쓴다.
+// 같은 해 기존 값과 합친다: 새 파일이 다루는 달만 바꾸고 나머지는 유지.
+function mergeLeaveImportPure(baseMembers, preview) {
+  let nextMembers = [...baseMembers];
+  const sheets = [...preview.filter((sh) => sh.kind !== "ledger"), ...preview.filter((sh) => sh.kind === "ledger")];
+  const resolved = new Map(); // 휴무표 연차 시트 사람 → 팀원 이름
+  sheets.forEach((sheet) => {
+    if (sheet.kind === "ledger") return;
+    const names = new Set(sheet.people.map((p) => p.name));
+    sheet.people.forEach((p) => {
+      const nm = resolveSheetName(nextMembers, p.name, names);
+      resolved.set(p, nm);
+      if (!nextMembers.some((mm) => mm.name === nm)) {
+        nextMembers.push({ id: genId("mem"), name: nm, title: p.title || "", dept: p.dept || defaultDept(), annualTotal: 15 });
+      }
+    });
+  });
+  const matches = matchLedgerPeople(nextMembers, preview);
+  const today = toKey(new Date());
+  sheets.forEach((sheet) => {
+    const y = String(sheet.year);
+    const cutoff = leaveCutoffFor(sheet);
+    const isLedger = sheet.kind === "ledger";
+    sheet.people.forEach((p) => {
+      const memberId = isLedger ? matches.byPerson.get(p) : (nextMembers.find((mm) => mm.name === resolved.get(p)) || {}).id;
+      if (!memberId) return;
+      nextMembers = nextMembers.map((mm) => {
+        if (mm.id !== memberId) return mm;
+        const leaveMap = { ...(mm.leave || {}) };
+        const prev = leaveMap[y] || null;
+        const prevLedgerCut = prev ? Number(prev.ledgerCutoff) || 0 : 0;
+        const actual = arr12(prev ? prev.actual : null);
+        const incoming = arr12(p.actual);
+        for (let i = 0; i < cutoff; i++) {
+          // 대장으로 확정된 달은 휴무표 연차 시트로 덮어쓰지 않는다
+          if (!isLedger && i < prevLedgerCut) continue;
+          actual[i] = incoming[i];
+        }
+        const rec = {
+          ...(prev || {}),
+          plan: isLedger ? arr12(prev ? prev.plan : null) : arr12(p.plan),
+          actual,
+          // 휴무표 연차 시트는 그 파일의 실적월로 다시 맞춘다(예전에 잘못 12월로 저장된 값도 바로잡힘). 대장 기준월보다 앞으로는 안 간다.
+          cutoffMonth: isLedger ? Math.max(prev ? Number(prev.cutoffMonth) || 0 : 0, cutoff) : Math.max(prevLedgerCut, cutoff),
+          importedAt: today,
+        };
+        if (isLedger) {
+          rec.base = p.base;
+          rec.accrued = p.accrued === null ? p.base : p.accrued;
+          rec.usedBefore = Math.round((rec.accrued - p.base) * 10) / 10;
+          rec.ledgerCutoff = cutoff;
+          rec.ledgerBasis = sheet.basis || "";
+          rec.ledgerName = p.name;
+        } else {
+          rec.basis = sheet.basis || "";
+          if (p.base !== null && p.base !== undefined && !prevLedgerCut) {
+            rec.base = p.base;
+            rec.accrued = p.accrued === null ? 0 : p.accrued;
+            rec.usedBefore = p.usedBefore || 0;
+          }
+          if (rec.base === undefined) rec.base = null;
+        }
+        leaveMap[y] = rec;
+        return { ...mm, leave: leaveMap, title: mm.title || p.title || "", dept: mm.dept || p.dept || defaultDept() };
+      });
+    });
+  });
+  return nextMembers;
 }
 
 // ---- 엑셀 파일 만들기 (ExcelJS: 서식·병합·수식 지원) ----
@@ -1288,7 +1509,7 @@ function addLeaveSheet(wb, { year, rows, basisText }) {
     const actTotal = sum(p.actual);
     ws.getCell(r, 17).value = { formula: `SUM(E${r}:P${r})`, result: planTotal };
     ws.getCell(r, 32).value = { formula: `SUM(T${r}:AE${r})`, result: actTotal };
-    if (p.hasData) {
+    if (p.hasData && p.base !== null && p.base !== undefined) {
       if (p.accrued !== null && p.accrued !== undefined) {
         ws.getCell(r, 18).value = p.accrued;
         ws.getCell(r, 19).value = p.usedBefore;
@@ -1310,6 +1531,85 @@ function addLeaveSheet(wb, { year, rows, basisText }) {
     }
   });
   if (rows.length > 0) mergeDeptCells(ws, startRow, rows.map((p) => ({ dept: p.dept })));
+  return ws;
+}
+
+// 연차(현장) 시트: 현장 원본 양식 그대로(구분=점, 세부구분, 계획 E~Q, 실적 R~AD, 비고 AE). 발생·잔여 칸은 원본에 없다.
+function addSiteLeaveSheet(wb, { year, rows, basisText }) {
+  const ws = wb.addWorksheet(safeSheetName(`${year}년 연차(${siteLabel()})`), {
+    pageSetup: { orientation: "landscape", paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
+    views: [{ showGridLines: false }],
+  });
+  const widths = { 1: 7.4, 2: 6.6, 3: 9, 4: 5.5, 17: 5.75, 30: 5.75, 31: 40 };
+  for (let c = 1; c <= 31; c++) ws.getColumn(c).width = widths[c] || 4.8;
+  ws.mergeCells("A2:AD3");
+  const t = ws.getCell("A2");
+  t.value = `${year}년 연차 사용 계획(${siteLabel()})`;
+  styleCell(t, { size: 20, bold: true, border: false });
+  ws.mergeCells("A4:D4");
+  const sec = ws.getCell("A4");
+  sec.value = "● HR 사업부 ";
+  styleCell(sec, { size: 12, bold: true, border: false });
+  const bs = ws.getCell("AE4");
+  bs.value = basisText || "";
+  styleCell(bs, { size: 8, border: false, color: "FF6B7280", align: { horizontal: "right", vertical: "middle", wrapText: true } });
+  ws.mergeCells("A5:B6");
+  ws.mergeCells("C5:C6");
+  ws.mergeCells("D5:D6");
+  ws.mergeCells("E5:Q5");
+  ws.mergeCells("R5:AD5");
+  ws.mergeCells("AE5:AE6");
+  [["A5", "구분"], ["C5", "성명"], ["D5", "직급"], ["E5", `${year}년 연차(계획)`], ["R5", `${year}년 연차(실적)`], ["AE5", "비고(미사용 사유)"]].forEach(([a, v]) => {
+    ws.getCell(a).value = v;
+  });
+  for (let m = 1; m <= 12; m++) {
+    ws.getCell(6, 4 + m).value = String(m);
+    ws.getCell(6, 17 + m).value = String(m);
+  }
+  ws.getCell(6, 17).value = "계";
+  ws.getCell(6, 30).value = "계";
+  for (let c = 1; c <= 31; c++) {
+    styleCell(ws.getCell(5, c), { bold: true, size: 9, fill: XL_HEAD_FILL });
+    styleCell(ws.getCell(6, c), { bold: true, size: 9, fill: XL_HEAD_FILL });
+  }
+  ws.getRow(6).height = 26;
+  const startRow = 7;
+  const sum = (a) => a.reduce((x, y) => x + (y || 0), 0);
+  rows.forEach((p, i) => {
+    const r = startRow + i;
+    ws.getRow(r).height = 16.5;
+    ws.getCell(r, 2).value = p.group || null;
+    ws.getCell(r, 3).value = p.name;
+    ws.getCell(r, 4).value = p.title;
+    for (let m = 1; m <= 12; m++) {
+      const pv = p.plan ? p.plan[m - 1] : 0;
+      const av = p.actual[m - 1];
+      if (pv) ws.getCell(r, 4 + m).value = pv;
+      if (av) ws.getCell(r, 17 + m).value = av;
+    }
+    ws.getCell(r, 17).value = { formula: `SUM(E${r}:P${r})`, result: p.plan ? sum(p.plan) : 0 };
+    ws.getCell(r, 30).value = { formula: `SUM(R${r}:AC${r})`, result: sum(p.actual) };
+    ws.getCell(r, 31).value = p.note || null;
+    for (let c = 1; c <= 31; c++) {
+      styleCell(ws.getCell(r, c), {
+        size: c <= 2 ? 8 : 9,
+        bold: c <= 2,
+        numFmt: c >= 5 && c <= 30 ? 'General;[Red]-General;"-"' : undefined,
+        align: c === 31 ? { horizontal: "left", vertical: "middle", wrapText: true } : XL_CENTER,
+      });
+    }
+  });
+  if (rows.length > 0) {
+    mergeDeptCells(ws, startRow, rows.map((p) => ({ dept: p.dept, group: p.group })));
+    // 세부구분(B열): 같은 점 안에서 이어진 같은 세부구분을 합친다
+    let i = 0;
+    while (i < rows.length) {
+      let j = i;
+      while (j + 1 < rows.length && rows[j + 1].dept === rows[i].dept && rows[j + 1].group && rows[j + 1].group === rows[i].group) j++;
+      if (j > i && rows[i].group) ws.mergeCells(startRow + i, 2, startRow + j, 2);
+      i = j + 1;
+    }
+  }
   return ws;
 }
 
@@ -1337,6 +1637,7 @@ function buildLeaveRows(year, members, schedules, holidayMap, refDate) {
     const s = computeLeaveSummary(m, year, schedules, holidayMap, refDate);
     return {
       dept: memberDept(m),
+      group: (m.group || "").trim(),
       name: m.name,
       title: memberTitle(m),
       plan: s.ld ? s.ld.plan : null,
@@ -1353,8 +1654,10 @@ function leaveBasisText(rows, year, refDate) {
   const cut = Math.max(0, ...rows.map((r) => r.cutoff || 0));
   const today = refDate || new Date();
   const stamp = `${today.getFullYear()}.${pad(today.getMonth() + 1)}.${pad(today.getDate())}`;
+  const refM = refDate ? refDate.getMonth() + 1 : 12;
   if (cut >= 12) return `1~12월: 연차 엑셀 실적 (${stamp} 작성)`;
-  if (cut > 0) return `1~${cut}월: 연차 엑셀 실적 / ${cut + 1}월~: 팀 스케쥴 (${stamp} 기준)`;
+  if (cut > 0 && refM > cut) return `1~${cut}월: 연차 엑셀 실적 / ${cut + 1 === refM ? `${refM}월` : `${cut + 1}~${refM}월`}: 팀 스케쥴 (${stamp} 기준)`;
+  if (cut > 0) return `1~${cut}월: 연차 엑셀 실적 (${stamp} 기준)`;
   return `팀 스케쥴 기준 (${stamp})`;
 }
 
@@ -1385,7 +1688,9 @@ async function generateScheduleWorkbook({ mode, year, month, members, schedules,
     fileName = `${year}년 휴무 실적 및 연차(${siteLabel()}).xlsx`;
   }
   const leaveRows = buildLeaveRows(year, members, schedules, holidayMap, refDate);
-  addLeaveSheet(wb, { year, rows: leaveRows, basisText: leaveBasisText(leaveRows, year, refDate) });
+  // 연차 시트 = 지난달까지 저장된 실적(엑셀·연차사용대장) + 그 이후 달은 팀 스케쥴 연차/반차
+  const addLeave = ACTIVE_SITE.id === "hq" ? addLeaveSheet : addSiteLeaveSheet;
+  addLeave(wb, { year, rows: leaveRows, basisText: leaveBasisText(leaveRows, year, refDate) });
   const buffer = await wb.xlsx.writeBuffer();
   return { buffer, fileName };
 }
@@ -2017,17 +2322,18 @@ function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYea
                     {hasFixedOff(m) ? <span style={{ color: "#0F766E" }}>{offDaysLabel(memberOffDays(m))}</span> : null}
                     {(() => {
                       const li = leaveInfo && leaveInfo[m.id];
-                      if (!li || !li.hasData) return <span style={{ color: "#9CA3AF" }}>(연 {m.annualTotal}일)</span>;
+                      if (!li || !li.hasBalance) return <span style={{ color: "#9CA3AF" }}>(연 {m.annualTotal}일)</span>;
                       const neg = li.remaining < 0;
                       const rm = li.refMonth;
                       const fromExcel = rm <= li.ld.cutoffMonth;
+                      const src = li.ld.ledgerBasis ? `연차사용대장 ${li.ld.ledgerBasis}` : "연차 엑셀 실적";
                       const tip =
                         `${leaveYear}년 ${rm}월 말 기준` +
                         `\n연초 잔여 ${fmtDays(li.ld.base)}일` +
                         (rm > 1 ? `\n− 1~${rm - 1}월 사용 ${fmtDays(li.prevUsed)}일 = 전월 잔여 ${fmtDays(li.prevRemaining)}일` : "") +
-                        `\n− ${rm}월 사용 ${fmtDays(li.thisMonth)}일 (${fromExcel ? "연차 엑셀 실적" : "팀 스케쥴 연차/반차"})` +
+                        `\n− ${rm}월 사용 ${fmtDays(li.thisMonth)}일 (${fromExcel ? src : "팀 스케쥴 연차/반차"})` +
                         `\n= 잔여 ${fmtDays(li.remaining)}일` +
-                        `\n(1~${li.ld.cutoffMonth}월은 연차 엑셀 실적, 이후는 팀 스케쥴)`;
+                        `\n(1~${li.ld.cutoffMonth}월은 ${src}, 이후는 팀 스케쥴)`;
                       return (
                         <span title={tip} style={{ color: neg ? "#DC2626" : "#0F766E", fontWeight: 600 }}>
                           잔여 {fmtDays(li.remaining)}일
@@ -3060,18 +3366,41 @@ function ExcelImportSection({ preview, members = [], schedules = [] }) {
 
 function LeaveImportSection({ preview, members, pendingNames = [] }) {
   if (!preview || preview.length === 0) return null;
+  const sheets = preview.filter((sh) => sh.kind !== "ledger");
+  const ledgers = preview.filter((sh) => sh.kind === "ledger");
+  // 같이 올린 휴무표·연차 시트로 새로 추가될 사람도 대장과 맞춰 본다(반영할 때와 같은 결과)
+  const pendingMembers = [];
+  sheets.forEach((sh) => {
+    const names = new Set(sh.people.map((p) => p.name));
+    sh.people.forEach((p) => {
+      const nm = resolveSheetName([...members, ...pendingMembers], p.name, names);
+      if (!members.some((m) => m.name === nm) && !pendingMembers.some((m) => m.name === nm)) pendingMembers.push({ id: `new:${nm}`, name: nm, dept: p.dept || defaultDept() });
+    });
+  });
+  pendingNames.forEach((n) => {
+    if (!members.some((m) => m.name === n) && !pendingMembers.some((m) => m.name === n)) pendingMembers.push({ id: `new:${n}`, name: n });
+  });
+  const ledgerMembers = [...members, ...pendingMembers];
+  const ledgerMatch = ledgers.length ? matchLedgerPeople(ledgerMembers, preview) : null;
   return (
     <div className="space-y-3 text-xs" style={{ color: "#374151" }}>
-      {preview.map((sheet) => {
+      {sheets.map((sheet) => {
         const cutoff = leaveCutoffFor(sheet);
         const matched = sheet.people;
-        const added = sheet.people.filter((p) => !members.some((m) => m.name === p.name) && !pendingNames.includes(p.name));
+        const names = new Set(sheet.people.map((p) => p.name));
+        const added = sheet.people.filter((p) => {
+          const nm = resolveSheetName([...members, ...pendingNames.map((n) => ({ name: n }))], p.name, names);
+          return !members.some((m) => m.name === nm) && !pendingNames.includes(nm);
+        });
+        const noBase = matched.every((p) => p.base === null || p.base === undefined);
         return (
           <div key={sheet.sheetName} className="border rounded p-3" style={{ borderColor: "#EEF0F3" }}>
             <p className="font-bold mb-1">
               {sheet.year}년 · {sheet.sheetName} <span style={{ color: "#9CA3AF", fontWeight: 400 }}>{sheet.basis}</span>
             </p>
-            <p className="mb-2" style={{ color: "#6B7280" }}>1~{cutoff}월은 이 엑셀의 실적을, {cutoff + 1}월부터는 팀 스케쥴의 연차/반차를 사용해서 잔여를 계산해요.</p>
+            <p className="mb-2" style={{ color: "#6B7280" }}>
+              1~{cutoff}월 계획·실적을 저장해요.{noBase ? " 이 시트에는 발생·잔여 칸이 없어서 잔여는 회사 연차사용대장을 올리면 계산돼요." : ` ${cutoff + 1}월부터는 팀 스케쥴의 연차/반차로 잔여를 계산해요.`}
+            </p>
             <table className="w-full text-xs">
               <thead>
                 <tr style={{ color: "#6B7280" }}>
@@ -3084,13 +3413,14 @@ function LeaveImportSection({ preview, members, pendingNames = [] }) {
               <tbody>
                 {matched.map((p) => {
                   const used = p.actual.slice(0, cutoff).reduce((a, b) => a + b, 0);
-                  const rem = Math.round((p.base - used) * 10) / 10;
+                  const hasBase = p.base !== null && p.base !== undefined;
+                  const rem = hasBase ? Math.round((p.base - used) * 10) / 10 : null;
                   return (
                     <tr key={p.name} className="border-t" style={{ borderColor: "#F3F4F6" }}>
                       <td className="py-1 font-semibold">{p.name}{p.title ? ` (${p.title})` : ""}</td>
-                      <td className="text-right py-1">{fmtDays(p.base)}</td>
+                      <td className="text-right py-1">{hasBase ? fmtDays(p.base) : "-"}</td>
                       <td className="text-right py-1">{fmtDays(used)}</td>
-                      <td className="text-right py-1 font-semibold" style={{ color: rem < 0 ? "#DC2626" : "#0F766E" }}>{fmtDays(rem)}</td>
+                      <td className="text-right py-1 font-semibold" style={{ color: rem !== null && rem < 0 ? "#DC2626" : "#0F766E" }}>{hasBase ? fmtDays(rem) : "-"}</td>
                     </tr>
                   );
                 })}
@@ -3104,7 +3434,58 @@ function LeaveImportSection({ preview, members, pendingNames = [] }) {
           </div>
         );
       })}
-      <p style={{ color: "#6B7280" }}>잔여 연차는 팀원 관리에 바로 표시돼요. 같은 연도 값이 이미 있으면 이번 값으로 교체돼요.</p>
+      {ledgers.length > 0 && (() => {
+        const cut = Math.max(...ledgers.map((sh) => sh.cutoff || 0));
+        const basis = [...new Set(ledgers.map((sh) => sh.basis))].join(", ");
+        const total = ledgers.reduce((a, sh) => a + sh.people.length, 0);
+        const sheetOf = new Map();
+        ledgers.forEach((sh) => sh.people.forEach((p) => sheetOf.set(p, sh.sheetName)));
+        const rows = [...ledgerMatch.matched].sort((a, b) => memberDept(a.member).localeCompare(memberDept(b.member)) || a.member.name.localeCompare(b.member.name));
+        const matchedIds = new Set(rows.map((x) => x.member.id));
+        const missing = ledgerMembers.filter((m) => !matchedIds.has(m.id) && !hasFixedOff(m));
+        return (
+          <div className="border rounded p-3" style={{ borderColor: "#EEF0F3" }}>
+            <p className="font-bold mb-1">
+              회사 연차사용대장 · 시트 {ledgers.length}개 <span style={{ color: "#9CA3AF", fontWeight: 400 }}>{basis}</span>
+            </p>
+            <p className="mb-2" style={{ color: "#6B7280" }}>
+              대장 직원 {total}명 중 팀원 {rows.length}명만 반영해요(대장에만 있는 사람은 추가하지 않아요). 대장의 미사용 연차가 {cut}월 말 잔여가 되고, {cut + 1}월부터는 팀 스케쥴 연차/반차를 빼서 이어가요.
+            </p>
+            <table className="w-full text-xs">
+              <thead>
+                <tr style={{ color: "#6B7280" }}>
+                  <th className="text-left py-1">이름</th>
+                  <th className="text-left py-1">대장(시트)</th>
+                  <th className="text-right py-1">연초 잔여</th>
+                  <th className="text-right py-1">1~{cut}월 사용</th>
+                  <th className="text-right py-1">{cut}월 말 잔여</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map(({ member, person }) => {
+                  const used = person.actual.slice(0, cut).reduce((a, b) => a + b, 0);
+                  return (
+                    <tr key={member.id} className="border-t" style={{ borderColor: "#F3F4F6" }}>
+                      <td className="py-1 font-semibold">{member.name}<span style={{ color: "#9CA3AF", fontWeight: 400 }}> {memberDept(member)}</span></td>
+                      <td className="py-1" style={{ color: "#6B7280" }}>{person.name !== member.name ? `${person.name} · ` : ""}{sheetOf.get(person)}</td>
+                      <td className="text-right py-1">{fmtDays(person.base)}</td>
+                      <td className="text-right py-1">{fmtDays(used)}</td>
+                      <td className="text-right py-1 font-semibold" style={{ color: person.remain < 0 ? "#DC2626" : "#0F766E" }}>{fmtDays(person.remain)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            {(missing.length > 0 || ledgerMatch.ambiguous.length > 0) && (
+              <p className="mt-2 rounded p-2" style={{ backgroundColor: "#FEF2F2", color: "#B91C1C" }}>
+                {missing.length > 0 && <>대장에서 못 찾은 팀원: <b>{missing.map((m) => m.name).join(", ")}</b> </>}
+                {ledgerMatch.ambiguous.length > 0 && <>같은 이름이 여러 지점에 있어 건너뜀: <b>{ledgerMatch.ambiguous.join(", ")}</b></>}
+              </p>
+            )}
+          </div>
+        );
+      })()}
+      <p style={{ color: "#6B7280" }}>잔여 연차는 팀원 관리에 바로 표시돼요. 같은 연도 값이 있으면 이번 파일이 다루는 달만 바뀌고, 대장으로 확정된 달은 휴무표 연차 시트로 덮어쓰지 않아요.</p>
     </div>
   );
 }
@@ -3719,7 +4100,7 @@ function App() {
     const monthEnd = new Date(leaveRef.y, leaveRef.m, 0);
     members.forEach((m) => {
       const s = computeLeaveSummary(m, leaveRef.y, schedules, holidayMap, monthEnd);
-      if (!s.hasData) {
+      if (!s.hasBalance) {
         info[m.id] = s;
         return;
       }
@@ -4249,38 +4630,7 @@ function App() {
     return { members: nextMembers, schedules: nextSchedules };
   };
 
-  // 연차 반영(순수 계산): 없는 사람 추가 + 연도별 연차 값 저장
-  const mergeLeaveImport = (baseMembers, preview) => {
-    let nextMembers = [...baseMembers];
-    preview.forEach((sheet) => {
-      sheet.people.forEach((p) => {
-        if (!nextMembers.some((mm) => mm.name === p.name)) {
-          nextMembers.push({ id: genId("mem"), name: p.name, title: p.title || "", dept: p.dept || defaultDept(), annualTotal: 15 });
-        }
-      });
-    });
-    preview.forEach((sheet) => {
-      const cutoffMonth = leaveCutoffFor(sheet);
-      sheet.people.forEach((p) => {
-        nextMembers = nextMembers.map((mm) => {
-          if (mm.name !== p.name) return mm;
-          const leaveMap = { ...(mm.leave || {}) };
-          leaveMap[String(sheet.year)] = {
-            accrued: p.accrued === null ? 0 : p.accrued,
-            usedBefore: p.usedBefore || 0,
-            base: p.base,
-            plan: arr12(p.plan),
-            actual: arr12(p.actual),
-            cutoffMonth,
-            basis: sheet.basis || "",
-            importedAt: toKey(new Date()),
-          };
-          return { ...mm, leave: leaveMap, title: mm.title || p.title || "", dept: mm.dept || p.dept || defaultDept() };
-        });
-      });
-    });
-    return nextMembers;
-  };
+  const mergeLeaveImport = (baseMembers, preview) => mergeLeaveImportPure(baseMembers, preview);
 
   // 한 번에 반영: 휴무 계획 → 연차 순서로 계산해서 한 번만 저장
   const applyUpload = () => {
