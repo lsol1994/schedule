@@ -23,7 +23,7 @@
 <script>
 // ─── 앱 버전 / 새 버전 감지 ───
 // 배포마다 이 값과 저장소 루트의 version.txt를 같은 값으로 올려야 함 (한쪽만 바꾸면 새 버전 감지가 안 됨)
-const APP_BUILD = '26_12_10_02';
+const APP_BUILD = '26_12_10_03';
 function checkForNewVersion() {
   fetch('version.txt?t=' + Date.now(), { cache: 'no-store' })
     .then(function (r) { return r.ok ? r.text() : null; })
@@ -97,7 +97,33 @@ function Upload(props) {
   );
 }
 
-const STORAGE_KEY = "team_schedule_app_v1";
+// ─── 본사 / 현장: 같은 페이지, 데이터는 Firebase 경로를 나눠서 따로 저장 ───
+// 본사는 기존 경로 그대로(데이터 이동 없음). 법정 공휴일은 두 곳 공통으로 본사 경로의 holidays를 쓴다.
+const SITES = [
+  { id: "hq", label: "본사", storageKey: "team_schedule_app_v1", defaultDept: "경영지원실" },
+  { id: "field", label: "현장", storageKey: "team_schedule_app_field_v1", defaultDept: "현장" },
+];
+const HQ_STORAGE_KEY = SITES[0].storageKey;
+const SITE_PREF_KEY = "team_schedule_site_v1";
+function siteById(id) {
+  return SITES.find((x) => x.id === id) || SITES[0];
+}
+function initialSiteId() {
+  try {
+    const q = new URLSearchParams(window.location.search).get("site");
+    if (q && SITES.some((x) => x.id === q)) return q;
+    const saved = window.localStorage.getItem(SITE_PREF_KEY);
+    if (saved && SITES.some((x) => x.id === saved)) return saved;
+  } catch (e) {
+    /* 기본값 사용 */
+  }
+  return SITES[0].id;
+}
+// 지금 보고 있는 사이트. App이 렌더할 때마다 맞춰 둔다(엑셀 양식 문구·기본 부서 등에 사용).
+let ACTIVE_SITE = SITES[0];
+function siteLabel() {
+  return ACTIVE_SITE.label;
+}
 
 const MEMBER_COLORS = [
   { bg: "#2563EB", light: "#DBEAFE" },
@@ -250,7 +276,10 @@ function seedData() {
 
 // ------------- excel import (계획 sheet -> schedules) -------------
 const EXCEL_TARGET_DEPT = "경영지원실"; // 연차(본사) 파일에서 읽는 부서
-const DEFAULT_DEPT = "경영지원실"; // 부서가 비어 있는 기존 팀원의 기본 부서
+// 부서가 비어 있는 팀원의 기본 부서: 본사 경영지원실, 현장 현장
+function defaultDept() {
+  return ACTIVE_SITE.defaultDept;
+}
 const FACTORY_DEPT = "제조/유통 사업본부";
 
 // ---- 부서 / 고정 휴무 요일 ----
@@ -258,7 +287,7 @@ function normDept(v) {
   return v === null || v === undefined ? "" : String(v).replace(/\s+/g, " ").trim();
 }
 function memberDept(m) {
-  return (m && normDept(m.dept)) || DEFAULT_DEPT;
+  return (m && normDept(m.dept)) || defaultDept();
 }
 // 고정 휴무 요일(0=일 … 6=토). 비어 있으면 주말·공휴일이 휴무인 일반 근무.
 function memberOffDays(m) {
@@ -282,7 +311,7 @@ function groupByDept(list) {
   return order.map((dept) => ({ dept, members: map[dept] }));
 }
 function deptOptions(members) {
-  const set = new Set([DEFAULT_DEPT, FACTORY_DEPT]);
+  const set = new Set(ACTIVE_SITE.id === "hq" ? [defaultDept(), FACTORY_DEPT] : [defaultDept()]);
   members.forEach((m) => set.add(memberDept(m)));
   return [...set];
 }
@@ -548,7 +577,7 @@ function getLeaveData(member, year) {
   if (own) {
     return { ...own, plan: arr12(own.plan), actual: arr12(own.actual), cutoffMonth: Number(own.cutoffMonth) || 0, source: "upload" };
   }
-  const seed = LEAVE_SEED[year];
+  const seed = ACTIVE_SITE.id === "hq" ? LEAVE_SEED[year] : null;
   const p = seed && member && seed.people[member.name];
   if (p) return { ...p, plan: arr12(p.plan), actual: arr12(p.actual), cutoffMonth: seed.cutoffMonth, basis: seed.basis, source: "seed" };
   return null;
@@ -783,7 +812,7 @@ function parseLeaveWorkbook(workbook) {
       }
       const name = row[nameCol];
       if (!name || normText(name) === "") continue;
-      if (dept && !dept.includes(EXCEL_TARGET_DEPT)) continue;
+      if (ACTIVE_SITE.id === "hq" && dept && !dept.includes(EXCEL_TARGET_DEPT)) continue; // 본사 연차 파일은 경영지원실만
       const accruedRaw = accruedCol >= 0 ? toNum(row[accruedCol]) : null;
       const usedBefore = usedCol >= 0 ? toNum(row[usedCol]) : null;
       const add = addCol >= 0 ? toNum(row[addCol]) || 0 : 0;
@@ -800,7 +829,7 @@ function parseLeaveWorkbook(workbook) {
       people.push({
         name: String(name).trim(),
         title: titleCol >= 0 && row[titleCol] ? String(row[titleCol]).trim() : "",
-        dept: deptLabel || EXCEL_TARGET_DEPT,
+        dept: deptLabel || defaultDept(),
         accrued,
         usedBefore: usedBefore || 0,
         base: Math.round(base * 10) / 10,
@@ -885,9 +914,9 @@ function safeSheetName(name) {
 function mergeDeptCells(ws, startRow, rows) {
   let i = 0;
   while (i < rows.length) {
-    const dept = rows[i].dept || DEFAULT_DEPT;
+    const dept = rows[i].dept || defaultDept();
     let j = i;
-    while (j + 1 < rows.length && (rows[j + 1].dept || DEFAULT_DEPT) === dept) j++;
+    while (j + 1 < rows.length && (rows[j + 1].dept || defaultDept()) === dept) j++;
     const r1 = startRow + i;
     const r2 = startRow + j;
     const hasGroup = rows.slice(i, j + 1).some((p) => p.group);
@@ -903,7 +932,7 @@ function mergeDeptCells(ws, startRow, rows) {
 
 // rows: [{ dept, group, name, title, marks[31], note }]
 function addMonthSheet(wb, { year, month, kind, rows, holidayMap, holidayWorkTotal }) {
-  const ws = wb.addWorksheet(safeSheetName(`${year}년 ${month}월 ${kind} 본사`), {
+  const ws = wb.addWorksheet(safeSheetName(`${year}년 ${month}월 ${kind} ${siteLabel()}`), {
     pageSetup: { orientation: "landscape", paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
     views: [{ showGridLines: false }],
   });
@@ -912,7 +941,7 @@ function addMonthSheet(wb, { year, month, kind, rows, holidayMap, holidayWorkTot
   ws.getRow(2).height = 31.5;
   ws.mergeCells("A2:AK2");
   const t = ws.getCell("A2");
-  t.value = `${month}월 휴무 ${kind}(본사)`;
+  t.value = `${month}월 휴무 ${kind}(${siteLabel()})`;
   styleCell(t, { size: 20, border: false });
   const dh = ws.getCell("AK3");
   dh.value = `대휴발생 : ${fmtDays(holidayWorkTotal)}개`;
@@ -984,7 +1013,7 @@ function addMonthSheet(wb, { year, month, kind, rows, holidayMap, holidayWorkTot
 
 // rows: [{ name, title, plan[12], accrued, usedBefore, actual[12], hasData }]
 function addLeaveSheet(wb, { year, rows, basisText }) {
-  const ws = wb.addWorksheet(safeSheetName(`${year}년 연차(본사)`), {
+  const ws = wb.addWorksheet(safeSheetName(`${year}년 연차(${siteLabel()})`), {
     pageSetup: { orientation: "landscape", paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
     views: [{ showGridLines: false }],
   });
@@ -992,11 +1021,11 @@ function addLeaveSheet(wb, { year, rows, basisText }) {
   for (let c = 1; c <= 36; c++) ws.getColumn(c).width = widths[c] || 4.8;
   ws.mergeCells("A2:AI3");
   const t = ws.getCell("A2");
-  t.value = `${year}년 연차 사용 계획(본사)`;
+  t.value = `${year}년 연차 사용 계획(${siteLabel()})`;
   styleCell(t, { size: 20, bold: true, border: false });
   ws.mergeCells("A4:D4");
   const sec = ws.getCell("A4");
-  sec.value = "● HR 사업부 ";
+  sec.value = ACTIVE_SITE.id === "hq" ? "● HR 사업부 " : `● ${siteLabel()} `;
   styleCell(sec, { size: 12, bold: true, border: false });
   const bs = ws.getCell("AJ4");
   bs.value = basisText || "";
@@ -1121,7 +1150,7 @@ function leaveBasisText(rows, year, refDate) {
 async function generateScheduleWorkbook({ mode, year, month, members, schedules, holidayMap, autoWeekend, today }) {
   const ExcelJSLib = await loadExcelJS();
   const wb = new ExcelJSLib.Workbook();
-  wb.creator = "팀 스케줄 캘린더";
+  wb.creator = `팀 스케줄 캘린더(${siteLabel()})`;
   const now = today || new Date();
   let fileName;
   let refDate;
@@ -1133,7 +1162,7 @@ async function generateScheduleWorkbook({ mode, year, month, members, schedules,
     const nxt = buildMonthRows(nY, nM, members, schedules, holidayMap, autoWeekend);
     addMonthSheet(wb, { year: nY, month: nM, kind: "계획", rows: nxt.rows, holidayMap, holidayWorkTotal: nxt.holidayWorkTotal });
     refDate = new Date(year, month, 0); // 선택한 달 말일까지 실적
-    fileName = `${year}년 ${pad(month)}월 실적 및 ${nY}년 ${pad(nM)}월 계획(본사).xlsx`;
+    fileName = `${year}년 ${pad(month)}월 실적 및 ${nY}년 ${pad(nM)}월 계획(${siteLabel()}).xlsx`;
   } else {
     for (let m = 1; m <= 12; m++) {
       const isPast = year < now.getFullYear() || (year === now.getFullYear() && m <= now.getMonth() + 1);
@@ -1141,7 +1170,7 @@ async function generateScheduleWorkbook({ mode, year, month, members, schedules,
       addMonthSheet(wb, { year, month: m, kind: isPast ? "실적" : "계획", rows: b.rows, holidayMap, holidayWorkTotal: b.holidayWorkTotal });
     }
     refDate = year < now.getFullYear() ? new Date(year, 11, 31) : now;
-    fileName = `${year}년 휴무 실적 및 연차(본사).xlsx`;
+    fileName = `${year}년 휴무 실적 및 연차(${siteLabel()}).xlsx`;
   }
   const leaveRows = buildLeaveRows(year, members, schedules, holidayMap, refDate);
   addLeaveSheet(wb, { year, rows: leaveRows, basisText: leaveBasisText(leaveRows, year, refDate) });
@@ -1654,7 +1683,7 @@ function FilterBar({ members, filterMembers, filterTypes, toggleMember, toggleTy
 function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYear, compInfo }) {
   const [open, setOpen] = useState(true);
   const [name, setName] = useState("");
-  const [dept, setDept] = useState(DEFAULT_DEPT);
+  const [dept, setDept] = useState(defaultDept());
   const [total, setTotal] = useState(15);
   const [editingId, setEditingId] = useState(null);
   const [edit, setEdit] = useState(null);
@@ -1663,7 +1692,7 @@ function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYea
 
   const submit = () => {
     if (!name.trim()) return;
-    onAdd({ name: name.trim(), dept: normDept(dept) || DEFAULT_DEPT, annualTotal: Number(total) || 0 });
+    onAdd({ name: name.trim(), dept: normDept(dept) || defaultDept(), annualTotal: Number(total) || 0 });
     setName("");
     setTotal(15);
   };
@@ -1676,7 +1705,7 @@ function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYea
     onUpdate(editingId, {
       name: edit.name.trim(),
       title: edit.title.trim(),
-      dept: normDept(edit.dept) || DEFAULT_DEPT,
+      dept: normDept(edit.dept) || defaultDept(),
       group: edit.group.trim(),
       annualTotal: Number(edit.annualTotal) || 0,
       offDays: [...edit.offDays].sort((x, y) => x - y),
@@ -2669,7 +2698,7 @@ function ExcelImportModal({ preview, busy, onCancel, onConfirm }) {
     <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4" onClick={onCancel}>
       <div className="bg-white rounded-xl shadow-xl w-full max-w-lg p-6 overflow-y-auto" style={{ maxHeight: "85vh" }} onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between mb-4">
-          <h3 className="text-base font-bold" style={{ color: "#111827" }}>엑셀 일정 반영 확인</h3>
+          <h3 className="text-base font-bold" style={{ color: "#111827" }}>엑셀 일정 반영 확인 <span style={{ color: ACCENT }}>· {siteLabel()}</span></h3>
           <button onClick={onCancel} className="p-1 -m-1"><X size={18} color="#9CA3AF" /></button>
         </div>
 
@@ -2688,6 +2717,11 @@ function ExcelImportModal({ preview, busy, onCancel, onConfirm }) {
             </div>
           ))}
 
+          {preview.some((sh) => SITES.some((x) => x.id !== ACTIVE_SITE.id && sh.sheetName.includes(x.label))) && (
+            <div className="rounded p-3 font-semibold" style={{ backgroundColor: "#FEE2E2", color: "#DC2626" }}>
+              시트 이름에 다른 사이트 이름이 있어요. 지금 {siteLabel()}에 반영돼요 — 맞는 파일인지 확인해 주세요.
+            </div>
+          )}
           {allNewNames.length > 0 && (
             <div className="rounded p-3" style={{ backgroundColor: "#F0FDFA", color: "#0F766E" }}>
               팀원 관리에 새로 추가: <span className="font-semibold">{allNewNames.join(", ")}</span> (엑셀의 부서·직급으로 등록되고 연차는 15일 기본값이에요. 팀원 관리에서 나중에 수정할 수 있어요)
@@ -2723,7 +2757,7 @@ function LeaveImportModal({ preview, members, onCancel, onConfirm }) {
     <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4" onClick={onCancel}>
       <div className="bg-white rounded-xl shadow-xl w-full max-w-lg p-6 overflow-y-auto" style={{ maxHeight: "85vh" }} onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between mb-4">
-          <h3 className="text-base font-bold" style={{ color: "#111827" }}>연차 잔여 반영 확인</h3>
+          <h3 className="text-base font-bold" style={{ color: "#111827" }}>연차 잔여 반영 확인 <span style={{ color: ACCENT }}>· {siteLabel()}</span></h3>
           <button onClick={onCancel} className="p-1 -m-1"><X size={18} color="#9CA3AF" /></button>
         </div>
         <div className="space-y-3 text-xs" style={{ color: "#374151" }}>
@@ -2833,7 +2867,7 @@ function ExcelExportModal({ open, onClose, members, schedules, holidayMap, defau
     <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4" onClick={onClose}>
       <div className="bg-white rounded-xl shadow-xl w-full max-w-md p-6 overflow-y-auto" style={{ maxHeight: "85vh" }} onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between mb-4">
-          <h3 className="text-base font-bold" style={{ color: "#111827" }}>휴무 실적·계획 엑셀 다운로드</h3>
+          <h3 className="text-base font-bold" style={{ color: "#111827" }}>휴무 실적·계획 엑셀 다운로드 <span style={{ color: ACCENT }}>· {siteLabel()}</span></h3>
           <button onClick={onClose} className="p-1 -m-1"><X size={18} color="#9CA3AF" /></button>
         </div>
         <div className="space-y-4 text-xs" style={{ color: "#374151" }}>
@@ -2853,9 +2887,9 @@ function ExcelExportModal({ open, onClose, members, schedules, holidayMap, defau
           </div>
           <div className="rounded p-3" style={{ backgroundColor: "#F9FAFB", color: "#4B5563" }}>
             {mode === "month" ? (
-              <>시트: <b>{year}년 {month}월 실적</b> · <b>{nY}년 {nM}월 계획</b> · <b>{year}년 연차(본사)</b></>
+              <>시트: <b>{year}년 {month}월 실적</b> · <b>{nY}년 {nM}월 계획</b> · <b>{year}년 연차({siteLabel()})</b></>
             ) : (
-              <>시트: <b>{year}년 1~12월</b> (지난 달까지는 실적, 이후는 계획) · <b>{year}년 연차(본사)</b></>
+              <>시트: <b>{year}년 1~12월</b> (지난 달까지는 실적, 이후는 계획) · <b>{year}년 연차({siteLabel()})</b></>
             )}
           </div>
           <div>
@@ -3056,6 +3090,10 @@ function App() {
   const [authLoaded, setAuthLoaded] = useState(false);
   const [user, setUser] = useState(null);
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
+  const [siteId, setSiteId] = useState(initialSiteId);
+  const site = siteById(siteId);
+  ACTIVE_SITE = site; // 자식 컴포넌트·엑셀 함수가 같은 사이트 기준으로 동작하도록 렌더 시점에 맞춘다
+  const STORAGE_KEY = site.storageKey;
   const [loaded, setLoaded] = useState(false);
   const [members, setMembers] = useState([]);
   const [schedules, setSchedules] = useState([]);
@@ -3095,15 +3133,39 @@ function App() {
   // subscribe to Firebase Realtime Database — keeps all team members in sync live
   useEffect(() => {
     if (!user) return;
+    const isHq = site.id === "hq";
+    // 사이트를 바꾸면 이전 사이트 데이터가 섞이지 않게 먼저 비운다
+    setLoaded(false);
+    setSaveError(false);
+    setNeedsSeedConfirm(false);
+    setMembers([]);
+    setSchedules([]);
+    setCompanyEvents([]);
+    setRecurringEvents([]);
+    if (!isHq) setHolidays([]);
     const dataRef = db.ref(STORAGE_KEY);
+    // 현장: 공휴일은 본사 경로 것을 같이 쓴다
+    const holRef = isHq ? null : db.ref(HQ_STORAGE_KEY + "/holidays");
+    const handleHolidays = (snap) => {
+      const v = snap.val();
+      setHolidays(Array.isArray(v) ? v.filter(Boolean) : v ? Object.values(v) : []);
+    };
+    if (holRef) holRef.on("value", handleHolidays, () => setSaveError(true));
     const handleValue = (snapshot) => {
       const data = snapshot.val();
       if (data) {
         setMembers(data.members || []);
         setSchedules(data.schedules || []);
         setCompanyEvents(data.companyEvents || []);
-        setHolidays(data.holidays || []);
+        if (isHq) setHolidays(data.holidays || []);
         setRecurringEvents(data.recurringEvents || []);
+        setNeedsSeedConfirm(false);
+      } else if (!isHq) {
+        // 현장은 처음엔 비어 있는 게 정상 — 팀원을 추가하면 그때 저장된다
+        setMembers([]);
+        setSchedules([]);
+        setCompanyEvents([]);
+        setRecurringEvents([]);
         setNeedsSeedConfirm(false);
       } else {
         // Nothing found at this path. This could mean it's genuinely a fresh
@@ -3120,17 +3182,40 @@ function App() {
       setLoaded(true);
     };
     dataRef.on("value", handleValue, handleError);
-    return () => dataRef.off("value", handleValue);
-  }, [user]);
+    return () => {
+      dataRef.off("value", handleValue);
+      if (holRef) holRef.off("value", handleHolidays);
+    };
+    // eslint-disable-next-line
+  }, [user, siteId]);
+
+  const switchSite = (id) => {
+    if (id === siteId) return;
+    try {
+      window.localStorage.setItem(SITE_PREF_KEY, id);
+      const url = new URL(window.location.href);
+      if (id === SITES[0].id) url.searchParams.delete("site");
+      else url.searchParams.set("site", id);
+      window.history.replaceState(null, "", url.toString());
+    } catch (e) {
+      /* 주소 갱신 실패는 무시 */
+    }
+    setFilterMembers(new Set());
+    setFilterTypes(new Set());
+    setSiteId(id);
+  };
+  useEffect(() => {
+    document.title = `팀 스케줄 캘린더 · ${site.label}`;
+  }, [site.label]);
 
   // 부서 기능 도입(1회): 부서가 하나도 없는 예전 데이터면 기존 팀원은 경영지원실로,
   // 엑셀 다운로드 창에만 있던 공장 인원(김환충·하성수)은 팀원으로 옮긴다. 이름이 이미 있으면 추가하지 않는다.
   const deptMigratedRef = useRef(false);
   useEffect(() => {
-    if (!loaded || saveError || deptMigratedRef.current || members.length === 0) return;
+    if (site.id !== "hq" || !loaded || saveError || deptMigratedRef.current || members.length === 0) return;
     deptMigratedRef.current = true;
     if (members.some((m) => normDept(m.dept))) return;
-    const next = members.map((m) => ({ ...m, dept: DEFAULT_DEPT }));
+    const next = members.map((m) => ({ ...m, dept: defaultDept() }));
     loadFactoryStaff()
       .filter((f) => f.enabled)
       .forEach((f) => {
@@ -3351,13 +3436,23 @@ function App() {
     setEditingKind(null);
   };
   const pushToFirebase = (overrides) => {
+    if (!loaded) return; // 사이트 전환 중(아직 안 불러옴)에는 저장하지 않는다
+    const isHq = site.id === "hq";
+    if (!isHq && overrides.holidays) {
+      // 현장에서 고친 공휴일은 공통(본사 경로)에 저장
+      db.ref(HQ_STORAGE_KEY + "/holidays")
+        .set(overrides.holidays)
+        .then(() => setSaveError(false))
+        .catch(() => setSaveError(true));
+      if (Object.keys(overrides).length === 1) return;
+    }
     const payload = {
       members: overrides.members ?? members,
       schedules: overrides.schedules ?? schedules,
       companyEvents: overrides.companyEvents ?? companyEvents,
-      holidays: overrides.holidays ?? holidays,
       recurringEvents: overrides.recurringEvents ?? recurringEvents,
     };
+    if (isHq) payload.holidays = overrides.holidays ?? holidays;
     db.ref(STORAGE_KEY)
       .set(payload)
       .then(() => setSaveError(false))
@@ -3433,7 +3528,7 @@ function App() {
     pushToFirebase({ recurringEvents: next });
   };
   const addMember = (data) => {
-    const newMember = { id: genId("mem"), dept: DEFAULT_DEPT, ...data };
+    const newMember = { id: genId("mem"), dept: defaultDept(), ...data };
     const newMembers = [...members, newMember];
     setMembers(newMembers);
     pushToFirebase({ members: newMembers });
@@ -3556,7 +3651,7 @@ function App() {
             id: genId("mem"),
             name: person.name,
             title: person.title || "",
-            dept: person.dept || DEFAULT_DEPT,
+            dept: person.dept || defaultDept(),
             group: person.group || "",
             offDays: person.offDays || [],
             annualTotal: 15,
@@ -3617,7 +3712,7 @@ function App() {
     leavePreview.forEach((sheet) => {
       sheet.people.forEach((p) => {
         if (!nextMembers.some((mm) => mm.name === p.name)) {
-          nextMembers.push({ id: genId("mem"), name: p.name, title: p.title || "", dept: p.dept || DEFAULT_DEPT, annualTotal: 15 });
+          nextMembers.push({ id: genId("mem"), name: p.name, title: p.title || "", dept: p.dept || defaultDept(), annualTotal: 15 });
         }
       });
     });
@@ -3637,7 +3732,7 @@ function App() {
             basis: sheet.basis || "",
             importedAt: toKey(new Date()),
           };
-          return { ...mm, leave, title: mm.title || p.title || "", dept: mm.dept || p.dept || DEFAULT_DEPT };
+          return { ...mm, leave, title: mm.title || p.title || "", dept: mm.dept || p.dept || defaultDept() };
         });
       });
     });
@@ -3735,6 +3830,13 @@ function App() {
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between mb-3">
             <div className="flex flex-wrap items-center gap-2 sm:gap-3">
               <h1 className="text-base sm:text-lg font-bold" style={{ color: "#111827" }}>팀 스케줄 캘린더</h1>
+              <div className="flex items-center rounded-lg border overflow-hidden" style={{ borderColor: ACCENT }} title="본사·현장은 팀원·일정을 따로 관리해요 (공휴일은 공통)">
+                {SITES.map((x) => (
+                  <button key={x.id} onClick={() => switchSite(x.id)} className="text-xs font-bold px-3 py-1.5" style={x.id === siteId ? { backgroundColor: ACCENT, color: "#fff" } : { backgroundColor: "#fff", color: "#6B7280" }}>
+                    {x.label}
+                  </button>
+                ))}
+              </div>
               <div className="flex items-center gap-1">
                 <button onClick={goPrev} className="p-2 rounded hover:bg-gray-100"><ChevronLeft size={16} /></button>
                 <span className="text-xs sm:text-sm font-semibold px-1" style={{ fontFamily: FONT_MONO, color: "#374151", minWidth: 150, display: "inline-block", textAlign: "center", whiteSpace: "nowrap" }}>
