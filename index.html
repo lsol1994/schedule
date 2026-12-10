@@ -23,7 +23,7 @@
 <script>
 // ─── 앱 버전 / 새 버전 감지 ───
 // 배포마다 이 값과 저장소 루트의 version.txt를 같은 값으로 올려야 함 (한쪽만 바꾸면 새 버전 감지가 안 됨)
-const APP_BUILD = '26_12_10_01';
+const APP_BUILD = '26_12_10_02';
 function checkForNewVersion() {
   fetch('version.txt?t=' + Date.now(), { cache: 'no-store' })
     .then(function (r) { return r.ok ? r.text() : null; })
@@ -249,7 +249,72 @@ function seedData() {
 }
 
 // ------------- excel import (계획 sheet -> schedules) -------------
-const EXCEL_TARGET_DEPT = "경영지원실";
+const EXCEL_TARGET_DEPT = "경영지원실"; // 연차(본사) 파일에서 읽는 부서
+const DEFAULT_DEPT = "경영지원실"; // 부서가 비어 있는 기존 팀원의 기본 부서
+const FACTORY_DEPT = "제조/유통 사업본부";
+
+// ---- 부서 / 고정 휴무 요일 ----
+function normDept(v) {
+  return v === null || v === undefined ? "" : String(v).replace(/\s+/g, " ").trim();
+}
+function memberDept(m) {
+  return (m && normDept(m.dept)) || DEFAULT_DEPT;
+}
+// 고정 휴무 요일(0=일 … 6=토). 비어 있으면 주말·공휴일이 휴무인 일반 근무.
+function memberOffDays(m) {
+  return m && Array.isArray(m.offDays) ? m.offDays.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6) : [];
+}
+function hasFixedOff(m) {
+  return memberOffDays(m).length > 0;
+}
+// 부서별로 묶기. 부서 순서는 목록에 처음 나온 순서, 부서 안에서는 원래 순서 유지.
+function groupByDept(list) {
+  const order = [];
+  const map = {};
+  list.forEach((m) => {
+    const d = memberDept(m);
+    if (!map[d]) {
+      map[d] = [];
+      order.push(d);
+    }
+    map[d].push(m);
+  });
+  return order.map((dept) => ({ dept, members: map[dept] }));
+}
+function deptOptions(members) {
+  const set = new Set([DEFAULT_DEPT, FACTORY_DEPT]);
+  members.forEach((m) => set.add(memberDept(m)));
+  return [...set];
+}
+function offDaysLabel(offDays) {
+  return offDays.length ? offDays.map((d) => WEEKDAYS[d]).join("·") + " 고정휴무" : "";
+}
+// 쉬는 날인가: 고정 휴무 요일이 있으면 그 요일만, 없으면 주말·공휴일
+function isRestDay(key, holidayMap, offDays) {
+  if (offDays && offDays.length) return offDays.includes(parseKey(key).getDay());
+  return isNonWorkingDay(key, holidayMap);
+}
+// 엑셀 한 달 행에서 고정 휴무 요일 추정: 그 달의 해당 요일이 전부 ●인 요일.
+// 토·일이 둘 다 대부분 ●이면(일반 주말 휴무, 주말 하루 근무 포함) 고정 휴무로 보지 않는다.
+function inferOffDays(year, month, markByDay) {
+  const daysInMonth = new Date(year, month, 0).getDate();
+  const out = [];
+  const ratio = [];
+  for (let dow = 0; dow < 7; dow++) {
+    let n = 0;
+    let off = 0;
+    for (let d = 1; d <= daysInMonth; d++) {
+      if (new Date(year, month - 1, d).getDay() !== dow) continue;
+      n++;
+      if (markByDay[d] === "●") off++;
+    }
+    ratio.push(n ? off / n : 0);
+    if (n > 0 && off === n) out.push(dow);
+  }
+  if (ratio[0] >= 0.5 && ratio[6] >= 0.5) return [];
+  if (out.length === 0 || out.length >= 5) return [];
+  return out;
+}
 
 function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
   const results = [];
@@ -262,26 +327,39 @@ function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
 
     const ws = workbook.Sheets[sheetName];
     const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
-    const dayRow = aoa[4] || []; // row 5: day-of-month numbers
+    // 날짜(1~31) 행 찾기: 보통 5행이지만 시트 범위가 2행부터 잡힌 파일(이 앱에서 내려받은 파일 등)도 있어 내용으로 찾는다
+    let dayRowIdx = -1;
+    for (let r = 0; r < Math.min(aoa.length, 12); r++) {
+      const nums = (aoa[r] || []).filter((v) => typeof v === "number" && v >= 1 && v <= 31);
+      if (nums.length >= 28 && nums[0] === 1) {
+        dayRowIdx = r;
+        break;
+      }
+    }
+    if (dayRowIdx < 0) return;
+    const dayRow = aoa[dayRowIdx] || [];
     const dayCols = [];
     dayRow.forEach((v, idx) => {
       if (typeof v === "number" && v >= 1 && v <= 31) dayCols.push({ col: idx, day: v });
     });
     if (dayCols.length === 0) return;
 
+    // A열 = 부서(병합), B열 = 세부구분(총괄/유통 등), C열 = 성명, D열 = 직급. 모든 부서를 읽는다.
     let currentDept = null;
-    const peopleMap = new Map(); // name -> { title, marks: [{day, mark}] }
-    for (let r = 5; r < aoa.length; r++) {
+    const deptMap = new Map(); // dept -> Map(name -> { title, group, marks })
+    for (let r = dayRowIdx + 1; r < aoa.length; r++) {
       const row = aoa[r] || [];
-      const deptCell = row[0];
-      if (deptCell !== null && deptCell !== undefined && String(deptCell).trim() !== "") {
-        currentDept = String(deptCell).trim();
-      }
+      const deptCell = normDept(row[0]);
+      if (deptCell) currentDept = deptCell;
       const name = row[2];
-      if (!name || !currentDept || !currentDept.includes(EXCEL_TARGET_DEPT)) continue;
+      if (!name || !currentDept) continue;
       const nameStr = String(name).trim();
+      if (!nameStr || /^\d+(\.\d+)?$/.test(nameStr) || nameStr === "성명") continue;
       const title = row[3] ? String(row[3]).trim() : "";
-      if (!peopleMap.has(nameStr)) peopleMap.set(nameStr, { title, marks: [] });
+      const group = row[1] !== null && row[1] !== undefined ? String(row[1]).trim() : "";
+      if (!deptMap.has(currentDept)) deptMap.set(currentDept, new Map());
+      const peopleMap = deptMap.get(currentDept);
+      if (!peopleMap.has(nameStr)) peopleMap.set(nameStr, { title, group, marks: [] });
       const entry = peopleMap.get(nameStr);
       dayCols.forEach(({ col, day }) => {
         const mark = row[col];
@@ -291,26 +369,33 @@ function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
       });
     }
 
+    deptMap.forEach((peopleMap, deptName) => {
     if (peopleMap.size === 0) return;
 
     const newNames = [];
     const unrecognized = [];
     const people = [];
     peopleMap.forEach((info, name) => {
-      if (!existingMembers.some((mm) => mm.name === name) && !newNames.includes(name)) {
+      const existing = existingMembers.find((mm) => mm.name === name);
+      if (!existing && !newNames.includes(name)) {
         newNames.push(name);
       }
       const classified = [];
-      // 토·일·공휴일: 휴무 표시가 있으면 기본 휴무라 따로 등록하지 않고,
-      // 휴무 표시가 없으면(빈칸) 그날 근무한 것이므로 휴일근무(연차)로 등록한다.
-      // 단, 이 사람 행이 통째로 비어 있으면(아직 작성 전) 휴일근무를 만들지 않는다.
       const markByDay = {};
       info.marks.forEach(({ day, mark }) => (markByDay[day] = mark));
+      // 고정 휴무 요일: 기존 팀원이 설정해 둔 값이 있으면 그대로, 없으면 엑셀에서 추정
+      const inferred = inferOffDays(year, month, markByDay);
+      const offDays = existing && Array.isArray(existing.offDays) ? memberOffDays(existing) : inferred;
+      const fixedOff = offDays.length > 0;
+      const restDay = (dateObj) => isRestDay(toKey(dateObj), holidayMap, offDays);
+      // 쉬는 날(주말·공휴일, 고정 휴무 인원은 그 요일): 휴무 표시가 있으면 기본 휴무라 따로 등록하지 않고,
+      // 일반 인원은 휴무 표시가 없으면(빈칸) 그날 근무한 것이므로 휴일근무(연차)로 등록한다.
+      // 단, 이 사람 행이 통째로 비어 있으면(아직 작성 전) 휴일근무를 만들지 않는다. 고정 휴무 인원은 휴일근무를 만들지 않는다.
       const rowFilled = info.marks.length > 0;
       const daysInMonth = new Date(year, month, 0).getDate();
       dayCols.forEach(({ day }) => {
-        if (day > daysInMonth || markByDay[day] !== undefined || !rowFilled) return;
-        if (isNonWorkingDay(toKey(new Date(year, month - 1, day)), holidayMap)) {
+        if (fixedOff || day > daysInMonth || markByDay[day] !== undefined || !rowFilled) return;
+        if (restDay(new Date(year, month - 1, day))) {
           classified.push({ day, type: "휴일근무", isHolidayWork: true, holidayWorkUnit: "full" });
         }
       });
@@ -319,7 +404,7 @@ function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
         .forEach(({ day, mark }) => {
           const dateObj = new Date(year, month - 1, day);
           if (day > daysInMonth) return;
-          if (isNonWorkingDay(toKey(dateObj), holidayMap)) return; // 주말·공휴일 휴무는 표시하지 않음
+          if (restDay(dateObj)) return; // 쉬는 날 휴무는 표시하지 않음
           let type = null;
           let isHolidayWork = false;
           if (mark === "●") {
@@ -353,6 +438,10 @@ function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
       people.push({
         name,
         title: info.title,
+        group: info.group,
+        dept: deptName,
+        offDays: inferred,
+        isNew: !existing,
         ranges: ranges.map((r) => ({
           type: r.type,
           isHolidayWork: r.isHolidayWork,
@@ -364,14 +453,15 @@ function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
     });
 
     results.push({
-      batchKey: `excel-${year}-${pad(month)}-${EXCEL_TARGET_DEPT}`,
+      batchKey: `excel-${year}-${pad(month)}-${deptName}`,
       year,
       month,
       sheetName,
-      deptName: EXCEL_TARGET_DEPT,
+      deptName,
       people,
       newNames,
       unrecognized,
+    });
     });
   });
   return results;
@@ -379,11 +469,9 @@ function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
 
 // ===== EXPORT_BLOCK_START =====
 // ------------- 엑셀 다운로드(휴무 실적/계획 + 연차) & 연차 잔여 -------------
-// 팀 스케쥴에 등록된 팀원 = 경영지원실.
-// 공장(제조/유통 사업본부) 인원은 팀 스케쥴에 없으므로, 정해진 고정 휴무 요일로 ●를 채워 아래에 같이 넣는다.
-const EXPORT_DEPT_LABEL = "경영지원실";
-const FACTORY_DEPT_LABEL = "제조/유통\n사업본부";
-// offDays: 고정 휴무 요일(0=일 … 6=토). 원본 양식 기준 토요일 고정, 공휴일은 휴무로 치지 않음.
+// 팀원의 부서별로 구분(A열)을 묶어 병합한다. 세부구분(B열)이 있는 부서는 A열만 병합하고 B열에 세부구분.
+// 고정 휴무 요일이 있는 인원(공장 등)은 그 요일에 ●, 공휴일은 휴무로 치지 않고, 대휴발생·연차 시트에서 뺀다.
+// 아래 DEFAULT_FACTORY_STAFF는 예전에 다운로드 창에만 있던 공장 인원 — 부서 기능 도입 시 팀원으로 한 번 옮긴다.
 const DEFAULT_FACTORY_STAFF = [
   { id: "fac_kimhc", group: "총괄", name: "김환충", title: "본부장", offDays: [6] },
   { id: "fac_hass", group: "유통", name: "하성수", title: "부장", offDays: [6] },
@@ -402,26 +490,6 @@ function loadFactoryStaff() {
   } catch (e) {
     return DEFAULT_FACTORY_STAFF.map((f) => ({ ...f, enabled: true }));
   }
-}
-function saveFactoryStaff(list) {
-  try {
-    const out = {};
-    list.forEach((f) => (out[f.id] = { offDays: f.offDays, enabled: f.enabled }));
-    window.localStorage.setItem(FACTORY_STORE_KEY, JSON.stringify(out));
-  } catch (e) {
-    /* 저장 실패 시 다음에 기본값 사용 */
-  }
-}
-// 공장 인원 한 달 표시값: 고정 휴무 요일만 ●
-function buildFactoryMarks(year, month, offDays) {
-  const daysInMonth = new Date(year, month, 0).getDate();
-  const set = new Set(offDays || []);
-  const marks = [];
-  for (let d = 1; d <= 31; d++) {
-    if (d > daysInMonth) marks.push(null);
-    else marks.push(set.has(new Date(year, month - 1, d).getDay()) ? "●" : "");
-  }
-  return marks;
 }
 const DEFAULT_TITLES = { 김경완: "상무", 김효주: "과장", 이솔: "대리", 장윤희: "과장" };
 const EXCELJS_CDN = "https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js";
@@ -487,7 +555,8 @@ function getLeaveData(member, year) {
 }
 
 // 한 팀원의 한 달 표시값(31칸). 해당 월에 없는 날짜는 null.
-function buildMonthMarks(year, month, memberId, schedules, holidayMap, autoWeekend) {
+// offDays가 있으면(고정 휴무 인원) 그 요일만 쉬는 날로 보고 공휴일은 근무일로 본다.
+function buildMonthMarks(year, month, memberId, schedules, holidayMap, autoWeekend, offDays) {
   const daysInMonth = new Date(year, month, 0).getDate();
   const byDay = {};
   const first = new Date(year, month - 1, 1);
@@ -518,7 +587,7 @@ function buildMonthMarks(year, month, memberId, schedules, holidayMap, autoWeeke
       continue;
     }
     const key = toKey(new Date(year, month - 1, d));
-    const nonWorking = isNonWorkingDay(key, holidayMap);
+    const nonWorking = isRestDay(key, holidayMap, offDays);
     const types = byDay[d] || [];
     const has = (t) => types.includes(t);
     let mk = "";
@@ -704,10 +773,14 @@ function parseLeaveWorkbook(workbook) {
     }
 
     let dept = "";
+    let deptLabel = "";
     const people = [];
     for (let r = headerIdx + 2; r < aoa.length; r++) {
       const row = aoa[r] || [];
-      if (row[0] !== null && row[0] !== undefined && normText(row[0]) !== "") dept = normText(row[0]);
+      if (row[0] !== null && row[0] !== undefined && normText(row[0]) !== "") {
+        dept = normText(row[0]);
+        deptLabel = normDept(row[0]);
+      }
       const name = row[nameCol];
       if (!name || normText(name) === "") continue;
       if (dept && !dept.includes(EXCEL_TARGET_DEPT)) continue;
@@ -727,6 +800,7 @@ function parseLeaveWorkbook(workbook) {
       people.push({
         name: String(name).trim(),
         title: titleCol >= 0 && row[titleCol] ? String(row[titleCol]).trim() : "",
+        dept: deptLabel || EXCEL_TARGET_DEPT,
         accrued,
         usedBefore: usedBefore || 0,
         base: Math.round(base * 10) / 10,
@@ -735,7 +809,7 @@ function parseLeaveWorkbook(workbook) {
       });
     }
     if (people.length === 0) return;
-    // 실적이 입력된 마지막 달(사람별). 실제 반영 기준월은 팀 스케쥴에 있는 사람들만으로 정한다(leaveCutoffFor).
+    // 실적이 입력된 마지막 달(사람별). 반영 기준월은 leaveCutoffFor에서 정한다.
     people.forEach((p) => {
       p.lastMonth = 0;
       p.actualRaw.forEach((v, i) => {
@@ -749,10 +823,11 @@ function parseLeaveWorkbook(workbook) {
   return results;
 }
 
-function leaveCutoffFor(sheet, members) {
+// 팀 스케쥴에 없는 사람도 반영 때 팀원으로 추가되므로, 시트의 모든 사람 기준으로 정한다.
+function leaveCutoffFor(sheet) {
   let cut = 0;
   sheet.people.forEach((p) => {
-    if (members.some((m) => m.name === p.name) && p.lastMonth > cut) cut = p.lastMonth;
+    if (p.lastMonth > cut) cut = p.lastMonth;
   });
   return cut;
 }
@@ -805,7 +880,28 @@ function safeSheetName(name) {
   return name.replace(/[\\/?*\[\]:]/g, " ").slice(0, 31);
 }
 
-// rows: [{ name, title, marks[31], note }]
+// 구분(A열) 병합: 같은 부서가 이어진 행을 하나로 묶는다(rows는 부서별로 모여 있어야 함).
+// 부서 안에 세부구분(B열)이 있으면 A열만 병합하고 B열에 세부구분, 없으면 A:B를 병합한다.
+function mergeDeptCells(ws, startRow, rows) {
+  let i = 0;
+  while (i < rows.length) {
+    const dept = rows[i].dept || DEFAULT_DEPT;
+    let j = i;
+    while (j + 1 < rows.length && (rows[j + 1].dept || DEFAULT_DEPT) === dept) j++;
+    const r1 = startRow + i;
+    const r2 = startRow + j;
+    const hasGroup = rows.slice(i, j + 1).some((p) => p.group);
+    if (hasGroup) {
+      if (r2 > r1) ws.mergeCells(r1, 1, r2, 1);
+    } else {
+      ws.mergeCells(r1, 1, r2, 2);
+    }
+    ws.getCell(r1, 1).value = dept;
+    i = j + 1;
+  }
+}
+
+// rows: [{ dept, group, name, title, marks[31], note }]
 function addMonthSheet(wb, { year, month, kind, rows, holidayMap, holidayWorkTotal }) {
   const ws = wb.addWorksheet(safeSheetName(`${year}년 ${month}월 ${kind} 본사`), {
     pageSetup: { orientation: "landscape", paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
@@ -873,18 +969,7 @@ function addMonthSheet(wb, { year, month, kind, rows, holidayMap, holidayWorkTot
     note.value = p.note || null;
     styleCell(note, { align: { horizontal: "left", vertical: "middle", wrapText: true } });
   });
-  // 구분 병합: 경영지원실은 A:B, 공장(제조/유통)은 A만 병합하고 B에 총괄/유통
-  const teamCount = rows.filter((p) => !p.factory).length;
-  if (teamCount > 0) {
-    ws.mergeCells(startRow, 1, startRow + teamCount - 1, 2);
-    ws.getCell(startRow, 1).value = EXPORT_DEPT_LABEL;
-  }
-  const facCount = rows.length - teamCount;
-  if (facCount > 0) {
-    const fr = startRow + teamCount;
-    if (facCount > 1) ws.mergeCells(fr, 1, fr + facCount - 1, 1);
-    ws.getCell(fr, 1).value = FACTORY_DEPT_LABEL;
-  }
+  mergeDeptCells(ws, startRow, rows);
   DAY_MARK_LEGEND.forEach(([mk, label], i) => {
     const r = startRow + i;
     const a = ws.getCell(r, 39);
@@ -983,30 +1068,34 @@ function addLeaveSheet(wb, { year, rows, basisText }) {
       });
     }
   });
-  if (rows.length > 0) {
-    ws.mergeCells(startRow, 1, startRow + rows.length - 1, 2);
-    ws.getCell(startRow, 1).value = EXPORT_DEPT_LABEL;
-  }
+  if (rows.length > 0) mergeDeptCells(ws, startRow, rows.map((p) => ({ dept: p.dept })));
   return ws;
 }
 
-function buildMonthRows(year, month, members, schedules, holidayMap, autoWeekend, factoryStaff) {
+// 부서별로 모은 순서(부서 첫 등장 순)
+function orderByDept(members) {
+  return groupByDept(members).flatMap((g) => g.members);
+}
+function buildMonthRows(year, month, members, schedules, holidayMap, autoWeekend) {
   let holidayWorkTotal = 0;
-  const rows = members.map((m) => {
-    const { marks, holidayWorkDays, holidayWork } = buildMonthMarks(year, month, m.id, schedules, holidayMap, autoWeekend);
-    holidayWorkTotal += holidayWorkDays;
-    return { name: m.name, title: memberTitle(m), marks, note: monthNote(marks.filter((x) => x !== null), holidayWork) };
-  });
-  // 공장 인원은 대휴발생 합계에 넣지 않는다(원본 양식과 동일)
-  (factoryStaff || []).forEach((f) => {
-    rows.push({ factory: true, group: f.group, name: f.name, title: f.title, marks: buildFactoryMarks(year, month, f.offDays), note: "" });
+  const rows = orderByDept(members).map((m) => {
+    const offDays = memberOffDays(m);
+    const fixed = offDays.length > 0;
+    // 고정 휴무 인원은 그 요일에 항상 ●
+    const { marks, holidayWorkDays, holidayWork } = buildMonthMarks(year, month, m.id, schedules, holidayMap, fixed ? true : autoWeekend, offDays);
+    // 고정 휴무 인원(공장)은 대휴발생 합계에 넣지 않는다(원본 양식과 동일)
+    if (!fixed) holidayWorkTotal += holidayWorkDays;
+    const g = (m.group || "").trim();
+    return { dept: memberDept(m), group: g, name: m.name, title: memberTitle(m), marks, note: monthNote(marks.filter((x) => x !== null), fixed ? null : holidayWork) };
   });
   return { rows, holidayWorkTotal };
 }
+// 연차(본사) 시트: 고정 휴무 인원(공장)은 넣지 않는다(원본 양식과 동일)
 function buildLeaveRows(year, members, schedules, holidayMap, refDate) {
-  return members.map((m) => {
+  return orderByDept(members.filter((m) => !hasFixedOff(m))).map((m) => {
     const s = computeLeaveSummary(m, year, schedules, holidayMap, refDate);
     return {
+      dept: memberDept(m),
       name: m.name,
       title: memberTitle(m),
       plan: s.ld ? s.ld.plan : null,
@@ -1029,7 +1118,7 @@ function leaveBasisText(rows, year, refDate) {
 }
 
 // mode: "month" | "year"
-async function generateScheduleWorkbook({ mode, year, month, members, schedules, holidayMap, autoWeekend, today, factoryStaff }) {
+async function generateScheduleWorkbook({ mode, year, month, members, schedules, holidayMap, autoWeekend, today }) {
   const ExcelJSLib = await loadExcelJS();
   const wb = new ExcelJSLib.Workbook();
   wb.creator = "팀 스케줄 캘린더";
@@ -1039,16 +1128,16 @@ async function generateScheduleWorkbook({ mode, year, month, members, schedules,
   if (mode === "month") {
     const nY = month === 12 ? year + 1 : year;
     const nM = month === 12 ? 1 : month + 1;
-    const cur = buildMonthRows(year, month, members, schedules, holidayMap, autoWeekend, factoryStaff);
+    const cur = buildMonthRows(year, month, members, schedules, holidayMap, autoWeekend);
     addMonthSheet(wb, { year, month, kind: "실적", rows: cur.rows, holidayMap, holidayWorkTotal: cur.holidayWorkTotal });
-    const nxt = buildMonthRows(nY, nM, members, schedules, holidayMap, autoWeekend, factoryStaff);
+    const nxt = buildMonthRows(nY, nM, members, schedules, holidayMap, autoWeekend);
     addMonthSheet(wb, { year: nY, month: nM, kind: "계획", rows: nxt.rows, holidayMap, holidayWorkTotal: nxt.holidayWorkTotal });
     refDate = new Date(year, month, 0); // 선택한 달 말일까지 실적
     fileName = `${year}년 ${pad(month)}월 실적 및 ${nY}년 ${pad(nM)}월 계획(본사).xlsx`;
   } else {
     for (let m = 1; m <= 12; m++) {
       const isPast = year < now.getFullYear() || (year === now.getFullYear() && m <= now.getMonth() + 1);
-      const b = buildMonthRows(year, m, members, schedules, holidayMap, autoWeekend, factoryStaff);
+      const b = buildMonthRows(year, m, members, schedules, holidayMap, autoWeekend);
       addMonthSheet(wb, { year, month: m, kind: isPast ? "실적" : "계획", rows: b.rows, holidayMap, holidayWorkTotal: b.holidayWorkTotal });
     }
     refDate = year < now.getFullYear() ? new Date(year, 11, 31) : now;
@@ -1565,29 +1654,46 @@ function FilterBar({ members, filterMembers, filterTypes, toggleMember, toggleTy
 function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYear, compInfo }) {
   const [open, setOpen] = useState(true);
   const [name, setName] = useState("");
+  const [dept, setDept] = useState(DEFAULT_DEPT);
   const [total, setTotal] = useState(15);
   const [editingId, setEditingId] = useState(null);
-  const [editName, setEditName] = useState("");
-  const [editTotal, setEditTotal] = useState(15);
+  const [edit, setEdit] = useState(null);
+  const depts = deptOptions(members);
+  const inputStyle = { borderColor: "#E5E7EB" };
 
   const submit = () => {
     if (!name.trim()) return;
-    onAdd({ name: name.trim(), annualTotal: Number(total) || 0 });
+    onAdd({ name: name.trim(), dept: normDept(dept) || DEFAULT_DEPT, annualTotal: Number(total) || 0 });
     setName("");
     setTotal(15);
   };
   const startEdit = (m) => {
     setEditingId(m.id);
-    setEditName(m.name);
-    setEditTotal(m.annualTotal);
+    setEdit({ name: m.name, title: m.title || memberTitle(m), dept: memberDept(m), group: m.group || "", annualTotal: m.annualTotal, offDays: memberOffDays(m) });
   };
   const saveEdit = () => {
-    onUpdate(editingId, { name: editName.trim(), annualTotal: Number(editTotal) || 0 });
+    if (!edit.name.trim()) return;
+    onUpdate(editingId, {
+      name: edit.name.trim(),
+      title: edit.title.trim(),
+      dept: normDept(edit.dept) || DEFAULT_DEPT,
+      group: edit.group.trim(),
+      annualTotal: Number(edit.annualTotal) || 0,
+      offDays: [...edit.offDays].sort((x, y) => x - y),
+    });
     setEditingId(null);
+  };
+  const toggleOff = (dow) => {
+    const set = new Set(edit.offDays);
+    set.has(dow) ? set.delete(dow) : set.add(dow);
+    setEdit({ ...edit, offDays: [...set] });
   };
 
   return (
     <div className="bg-white border rounded-lg p-4" style={{ borderColor: "#EEF0F3" }}>
+      <datalist id="dept-options">
+        {depts.map((d) => <option key={d} value={d} />)}
+      </datalist>
       <div className="flex items-center justify-between mb-3">
         <h3 className="text-sm font-bold" style={{ color: "#111827" }}>팀원 관리</h3>
         <button onClick={() => setOpen(!open)} className="text-xs font-semibold px-1.5 py-0.5" style={{ color: ACCENT }}>{open ? "숨기기" : "펼치기"}</button>
@@ -1595,15 +1701,39 @@ function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYea
       {open && (
         <>
           <div className="space-y-1.5 mb-3">
-            {members.map((m) => {
+            {groupByDept(members).map((g) => (
+              <div key={g.dept}>
+                <p className="text-xs font-bold pt-1.5 pb-0.5 border-b mb-1" style={{ color: "#4B5563", borderColor: "#F3F4F6" }}>
+                  {g.dept} <span style={{ color: "#9CA3AF", fontWeight: 400 }}>{g.members.length}명</span>
+                </p>
+            {g.members.map((m) => {
               const color = MEMBER_COLORS[hashColorIndex(m.id)];
-              if (editingId === m.id) {
+              if (editingId === m.id && edit) {
                 return (
-                  <div key={m.id} className="flex items-center gap-1.5">
-                    <input value={editName} onChange={(e) => setEditName(e.target.value)} className="flex-1 text-xs border rounded px-2 py-1" style={{ borderColor: "#E5E7EB" }} />
-                    <input type="number" value={editTotal} onChange={(e) => setEditTotal(e.target.value)} className="w-14 text-xs border rounded px-2 py-1" style={{ borderColor: "#E5E7EB" }} />
-                    <button onClick={saveEdit} className="text-xs font-semibold" style={{ color: ACCENT }}>저장</button>
-                    <button onClick={() => setEditingId(null)} className="text-xs" style={{ color: "#9CA3AF" }}>취소</button>
+                  <div key={m.id} className="rounded border p-2 space-y-1.5 text-xs" style={{ borderColor: "#E5E7EB", backgroundColor: "#F9FAFB" }}>
+                    <div className="flex items-center gap-1.5">
+                      <input placeholder="이름" value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} className="flex-1 min-w-0 border rounded px-2 py-1" style={inputStyle} />
+                      <input placeholder="직급" value={edit.title} onChange={(e) => setEdit({ ...edit, title: e.target.value })} className="w-16 border rounded px-2 py-1" style={inputStyle} />
+                      <input type="number" title="연차 일수" value={edit.annualTotal} onChange={(e) => setEdit({ ...edit, annualTotal: e.target.value })} className="w-12 border rounded px-2 py-1" style={inputStyle} />
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input list="dept-options" placeholder="부서" value={edit.dept} onChange={(e) => setEdit({ ...edit, dept: e.target.value })} className="flex-1 min-w-0 border rounded px-2 py-1" style={inputStyle} />
+                      <input placeholder="세부구분(선택)" value={edit.group} onChange={(e) => setEdit({ ...edit, group: e.target.value })} className="w-24 border rounded px-2 py-1" style={inputStyle} />
+                    </div>
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <span style={{ color: "#6B7280" }}>고정 휴무</span>
+                      {WEEKDAYS.map((w, dow) => {
+                        const on = edit.offDays.includes(dow);
+                        return (
+                          <button key={dow} type="button" onClick={() => toggleOff(dow)} className="w-6 h-6 rounded border" style={on ? { backgroundColor: ACCENT, color: "#fff", borderColor: ACCENT } : { backgroundColor: "#fff", color: dow === 0 ? "#DC2626" : dow === 6 ? "#2563EB" : "#6B7280", borderColor: "#E5E7EB" }}>{w}</button>
+                        );
+                      })}
+                    </div>
+                    <p style={{ color: "#9CA3AF" }}>고정 휴무 요일은 공장처럼 정해진 요일만 쉬는 인원만 체크하세요. 비워 두면 주말·공휴일 휴무로 봐요.</p>
+                    <div className="flex items-center justify-end gap-2">
+                      <button onClick={() => setEditingId(null)} style={{ color: "#9CA3AF" }}>취소</button>
+                      <button onClick={saveEdit} className="font-semibold" style={{ color: ACCENT }}>저장</button>
+                    </div>
                   </div>
                 );
               }
@@ -1612,6 +1742,9 @@ function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYea
                   <span className="flex items-center gap-1.5">
                     <span className="inline-block w-2 h-2 rounded-full" style={{ backgroundColor: color.bg }} />
                     {m.name}
+                    {memberTitle(m) ? <span style={{ color: "#6B7280" }}>{memberTitle(m)}</span> : null}
+                    {m.group ? <span style={{ color: "#9CA3AF" }}>({m.group})</span> : null}
+                    {hasFixedOff(m) ? <span style={{ color: "#0F766E" }}>{offDaysLabel(memberOffDays(m))}</span> : null}
                     {(() => {
                       const li = leaveInfo && leaveInfo[m.id];
                       if (!li || !li.hasData) return <span style={{ color: "#9CA3AF" }}>(연 {m.annualTotal}일)</span>;
@@ -1649,10 +1782,13 @@ function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYea
                 </div>
               );
             })}
+              </div>
+            ))}
             {members.length === 0 && <p className="text-xs" style={{ color: "#9CA3AF" }}>등록된 팀원이 없습니다.</p>}
           </div>
           <div className="flex items-center gap-1.5 pt-2 border-t" style={{ borderColor: "#F3F4F6" }}>
-            <input placeholder="이름" value={name} onChange={(e) => setName(e.target.value)} className="flex-1 text-xs border rounded px-2 py-1.5" style={{ borderColor: "#E5E7EB" }} />
+            <input placeholder="이름" value={name} onChange={(e) => setName(e.target.value)} className="flex-1 min-w-0 text-xs border rounded px-2 py-1.5" style={{ borderColor: "#E5E7EB" }} />
+            <input list="dept-options" placeholder="부서" value={dept} onChange={(e) => setDept(e.target.value)} className="w-24 text-xs border rounded px-2 py-1.5" style={{ borderColor: "#E5E7EB" }} />
             <input type="number" placeholder="연차" value={total} onChange={(e) => setTotal(e.target.value)} className="w-14 text-xs border rounded px-2 py-1.5" style={{ borderColor: "#E5E7EB" }} />
             <button onClick={submit} className="text-xs font-semibold px-2 py-1.5 rounded text-white" style={{ backgroundColor: ACCENT }}>추가</button>
           </div>
@@ -2527,7 +2663,7 @@ function ChangePasswordModal({ open, onClose }) {
 function ExcelImportModal({ preview, busy, onCancel, onConfirm }) {
   if (!preview) return null;
   const totalEntries = preview.reduce((acc, s) => acc + s.people.reduce((a2, p) => a2 + p.ranges.length, 0), 0);
-  const allNewNames = [...new Set(preview.flatMap((s) => s.newNames))];
+  const allNewNames = [...new Set(preview.flatMap((s) => s.people.filter((p) => p.isNew).map((p) => `${p.name}(${s.deptName}${p.offDays && p.offDays.length ? " · " + offDaysLabel(p.offDays) : ""})`)))];
   const allUnrecognized = preview.flatMap((s) => s.unrecognized);
   return (
     <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4" onClick={onCancel}>
@@ -2554,7 +2690,7 @@ function ExcelImportModal({ preview, busy, onCancel, onConfirm }) {
 
           {allNewNames.length > 0 && (
             <div className="rounded p-3" style={{ backgroundColor: "#F0FDFA", color: "#0F766E" }}>
-              새로 추가될 팀원: <span className="font-semibold">{allNewNames.join(", ")}</span> (연차 15일 기본값으로 등록되며, 팀원 관리에서 나중에 수정할 수 있어요)
+              팀원 관리에 새로 추가: <span className="font-semibold">{allNewNames.join(", ")}</span> (엑셀의 부서·직급으로 등록되고 연차는 15일 기본값이에요. 팀원 관리에서 나중에 수정할 수 있어요)
             </div>
           )}
 
@@ -2592,9 +2728,9 @@ function LeaveImportModal({ preview, members, onCancel, onConfirm }) {
         </div>
         <div className="space-y-3 text-xs" style={{ color: "#374151" }}>
           {preview.map((sheet) => {
-            const cutoff = leaveCutoffFor(sheet, members);
-            const matched = sheet.people.filter((p) => members.some((m) => m.name === p.name));
-            const skipped = sheet.people.filter((p) => !members.some((m) => m.name === p.name));
+            const cutoff = leaveCutoffFor(sheet);
+            const matched = sheet.people;
+            const added = sheet.people.filter((p) => !members.some((m) => m.name === p.name));
             return (
               <div key={sheet.sheetName} className="border rounded p-3" style={{ borderColor: "#EEF0F3" }}>
                 <p className="font-bold mb-1">
@@ -2625,8 +2761,11 @@ function LeaveImportModal({ preview, members, onCancel, onConfirm }) {
                     })}
                   </tbody>
                 </table>
-                {matched.length === 0 && <p style={{ color: "#DC2626" }}>팀 스케쥴에 있는 팀원과 이름이 일치하는 사람이 없어요.</p>}
-                {skipped.length > 0 && <p className="mt-2" style={{ color: "#9CA3AF" }}>팀 스케쥴에 없어 제외: {skipped.map((p) => p.name).join(", ")}</p>}
+                {added.length > 0 && (
+                  <p className="mt-2 rounded p-2" style={{ backgroundColor: "#F0FDFA", color: "#0F766E" }}>
+                    팀원 관리에 새로 추가: <span className="font-semibold">{added.map((p) => `${p.name}(${p.dept})`).join(", ")}</span>
+                  </p>
+                )}
               </div>
             );
           })}
@@ -2647,11 +2786,9 @@ function ExcelExportModal({ open, onClose, members, schedules, holidayMap, defau
   const [month, setMonth] = useState(defaultDate.getMonth() + 1);
   const [selected, setSelected] = useState(new Set());
   const [autoWeekend, setAutoWeekend] = useState(true);
-  const [factory, setFactory] = useState(() => loadFactoryStaff());
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (!open) return;
-    setFactory(loadFactoryStaff());
     setYear(defaultDate.getFullYear());
     setMonth(defaultDate.getMonth() + 1);
     setSelected(new Set(members.map((m) => m.id)));
@@ -2667,13 +2804,11 @@ function ExcelExportModal({ open, onClose, members, schedules, holidayMap, defau
     next.has(id) ? next.delete(id) : next.add(id);
     setSelected(next);
   };
-  const updateFactory = (id, patch) => setFactory((prev) => prev.map((f) => (f.id === id ? { ...f, ...patch } : f)));
-  const toggleFactoryDay = (id, dow) => {
-    const f = factory.find((x) => x.id === id);
-    if (!f) return;
-    const set = new Set(f.offDays);
-    set.has(dow) ? set.delete(dow) : set.add(dow);
-    updateFactory(id, { offDays: [...set].sort((a, b) => a - b) });
+  const toggleDept = (list) => {
+    const next = new Set(selected);
+    const allOn = list.every((m) => next.has(m.id));
+    list.forEach((m) => (allOn ? next.delete(m.id) : next.add(m.id)));
+    setSelected(next);
   };
   const run = async () => {
     const chosen = members.filter((m) => selected.has(m.id));
@@ -2683,9 +2818,7 @@ function ExcelExportModal({ open, onClose, members, schedules, holidayMap, defau
     }
     setBusy(true);
     try {
-      saveFactoryStaff(factory);
-      const factoryStaff = factory.filter((f) => f.enabled);
-      const { buffer, fileName } = await generateScheduleWorkbook({ mode, year, month, members: chosen, schedules, holidayMap, autoWeekend, factoryStaff });
+      const { buffer, fileName } = await generateScheduleWorkbook({ mode, year, month, members: chosen, schedules, holidayMap, autoWeekend });
       downloadBuffer(buffer, fileName);
       onClose();
     } catch (err) {
@@ -2726,41 +2859,32 @@ function ExcelExportModal({ open, onClose, members, schedules, holidayMap, defau
             )}
           </div>
           <div>
-            <p className="font-semibold mb-1.5">포함할 팀원 <span style={{ color: "#9CA3AF", fontWeight: 400 }}>· 구분: {EXPORT_DEPT_LABEL}</span></p>
-            <div className="flex flex-wrap gap-x-4 gap-y-1.5">
-              {members.map((m) => (
-                <label key={m.id} className="flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={selected.has(m.id)} onChange={() => toggle(m.id)} />
-                  {m.name}{memberTitle(m) ? ` ${memberTitle(m)}` : ""}
-                </label>
-              ))}
-            </div>
-          </div>
-          <div>
-            <p className="font-semibold mb-1.5">공장 인원 <span style={{ color: "#9CA3AF", fontWeight: 400 }}>· 구분: 제조/유통 사업본부 · 고정 휴무 요일에 ● 자동 표시</span></p>
-            <div className="space-y-1.5">
-              {factory.map((f) => (
-                <div key={f.id} className="flex flex-wrap items-center gap-2">
-                  <label className="flex items-center gap-1.5 cursor-pointer" style={{ minWidth: 120 }}>
-                    <input type="checkbox" checked={f.enabled} onChange={(e) => updateFactory(f.id, { enabled: e.target.checked })} />
-                    {f.name} {f.title} <span style={{ color: "#9CA3AF" }}>({f.group})</span>
+            <p className="font-semibold mb-1.5">포함할 팀원 <span style={{ color: "#9CA3AF", fontWeight: 400 }}>· 부서별로 구분 칸이 합쳐져요 (부서는 팀원 관리에서 설정)</span></p>
+            <div className="space-y-2">
+              {groupByDept(members).map((g) => (
+                <div key={g.dept} className="rounded border p-2" style={{ borderColor: "#EEF0F3" }}>
+                  <label className="flex items-center gap-1.5 cursor-pointer font-semibold mb-1" style={{ color: "#111827" }}>
+                    <input type="checkbox" checked={g.members.every((m) => selected.has(m.id))} onChange={() => toggleDept(g.members)} />
+                    {g.dept} <span style={{ color: "#9CA3AF", fontWeight: 400 }}>{g.members.length}명</span>
                   </label>
-                  <div className="flex gap-0.5">
-                    {WEEKDAYS.map((w, dow) => {
-                      const on = f.offDays.includes(dow);
-                      return (
-                        <button key={dow} type="button" disabled={!f.enabled} onClick={() => toggleFactoryDay(f.id, dow)} className="text-xs w-6 h-6 rounded border disabled:opacity-40" style={on ? { backgroundColor: ACCENT, color: "#fff", borderColor: ACCENT } : { backgroundColor: "#fff", color: dow === 0 ? "#DC2626" : dow === 6 ? "#2563EB" : "#6B7280", borderColor: "#E5E7EB" }}>{w}</button>
-                      );
-                    })}
+                  <div className="flex flex-wrap gap-x-4 gap-y-1.5 pl-5">
+                    {g.members.map((m) => (
+                      <label key={m.id} className="flex items-center gap-1.5 cursor-pointer">
+                        <input type="checkbox" checked={selected.has(m.id)} onChange={() => toggle(m.id)} />
+                        {m.name}{memberTitle(m) ? ` ${memberTitle(m)}` : ""}
+                        {m.group ? <span style={{ color: "#9CA3AF" }}>({m.group})</span> : null}
+                        {hasFixedOff(m) ? <span style={{ color: "#0F766E" }}>· {offDaysLabel(memberOffDays(m))}</span> : null}
+                      </label>
+                    ))}
                   </div>
                 </div>
               ))}
             </div>
-            <p className="mt-1" style={{ color: "#9CA3AF" }}>공장 인원은 공휴일을 따로 휴무로 치지 않고, 연차 등은 팀 스케쥴에 없어서 다운로드 후 직접 적어 주세요. 요일 설정은 이 브라우저에 기억돼요.</p>
+            <p className="mt-1" style={{ color: "#9CA3AF" }}>고정 휴무 요일이 있는 인원(공장 등)은 그 요일에 ● 자동 표시, 공휴일은 휴무로 치지 않고 대휴발생·연차 시트에서는 빠져요.</p>
           </div>
           <label className="flex items-start gap-1.5 cursor-pointer">
             <input type="checkbox" checked={autoWeekend} onChange={(e) => setAutoWeekend(e.target.checked)} className="mt-0.5" />
-            <span>{EXPORT_DEPT_LABEL} 주말·공휴일은 자동으로 ●(휴무) 표시 <span style={{ color: "#9CA3AF" }}>— '휴일근무'로 등록한 날은 빈칸(근무)으로 남겨요</span></span>
+            <span>주말·공휴일은 자동으로 ●(휴무) 표시 <span style={{ color: "#9CA3AF" }}>— '휴일근무'로 등록한 날은 빈칸(근무)으로 남겨요</span></span>
           </label>
           <p style={{ color: "#9CA3AF" }}>표시 기준: 휴무·대체휴무(연차) ●, 연차, 반차, 대체휴무(반차) ◐, 경조휴무 경조, 무급 ★. 외부/내부일정은 넣지 않아요. 대휴발생은 휴일근무 연차 1·반차 0.5로 합산해요.</p>
         </div>
@@ -2998,6 +3122,25 @@ function App() {
     dataRef.on("value", handleValue, handleError);
     return () => dataRef.off("value", handleValue);
   }, [user]);
+
+  // 부서 기능 도입(1회): 부서가 하나도 없는 예전 데이터면 기존 팀원은 경영지원실로,
+  // 엑셀 다운로드 창에만 있던 공장 인원(김환충·하성수)은 팀원으로 옮긴다. 이름이 이미 있으면 추가하지 않는다.
+  const deptMigratedRef = useRef(false);
+  useEffect(() => {
+    if (!loaded || saveError || deptMigratedRef.current || members.length === 0) return;
+    deptMigratedRef.current = true;
+    if (members.some((m) => normDept(m.dept))) return;
+    const next = members.map((m) => ({ ...m, dept: DEFAULT_DEPT }));
+    loadFactoryStaff()
+      .filter((f) => f.enabled)
+      .forEach((f) => {
+        if (next.some((m) => m.name === f.name)) return;
+        next.push({ id: genId("mem"), name: f.name, title: f.title, dept: FACTORY_DEPT, group: f.group, offDays: f.offDays, annualTotal: 15 });
+      });
+    setMembers(next);
+    pushToFirebase({ members: next });
+    // eslint-disable-next-line
+  }, [loaded, saveError, members]);
 
   // 무급은 화면에서 항상 제외한다 (요구사항 4). 과거 데이터에 남아있어도 표시되지 않는다.
   const filteredSchedules = useMemo(() => {
@@ -3290,7 +3433,7 @@ function App() {
     pushToFirebase({ recurringEvents: next });
   };
   const addMember = (data) => {
-    const newMember = { id: genId("mem"), ...data };
+    const newMember = { id: genId("mem"), dept: DEFAULT_DEPT, ...data };
     const newMembers = [...members, newMember];
     setMembers(newMembers);
     pushToFirebase({ members: newMembers });
@@ -3389,7 +3532,7 @@ function App() {
       const results = parseExcelWorkbook(wb, members, holidayMap);
       const leaveResults = parseLeaveWorkbook(wb);
       if (results.length === 0 && leaveResults.length === 0) {
-        alert('"계획" 시트(휴무 계획)나 연차 사용 시트에서 "경영지원실" 데이터를 찾지 못했습니다. 파일 구조를 확인해 주세요.');
+        alert('"계획" 시트(휴무 계획)나 연차 사용 시트에서 팀원 데이터를 찾지 못했습니다. 파일 구조를 확인해 주세요.');
       } else {
         if (results.length > 0) setExcelPreview(results);
         if (leaveResults.length > 0) setLeavePreview(leaveResults);
@@ -3406,15 +3549,30 @@ function App() {
     setExcelBusy(true);
     let nextMembers = [...members];
     excelPreview.forEach((sheet) => {
-      sheet.newNames.forEach((name) => {
-        if (!nextMembers.some((mm) => mm.name === name)) {
-          nextMembers.push({ id: genId("mem"), name, annualTotal: 15 });
-        }
-      });
-      // 직급은 엑셀 다운로드 때 쓰이므로, 비어 있으면 엑셀 값으로 채워 둔다
       sheet.people.forEach((person) => {
-        if (!person.title) return;
-        nextMembers = nextMembers.map((mm) => (mm.name === person.name && !mm.title ? { ...mm, title: person.title } : mm));
+        if (!nextMembers.some((mm) => mm.name === person.name)) {
+          // 팀원 관리에 없는 사람: 엑셀의 부서·세부구분·직급·고정 휴무 요일로 자동 추가
+          nextMembers.push({
+            id: genId("mem"),
+            name: person.name,
+            title: person.title || "",
+            dept: person.dept || DEFAULT_DEPT,
+            group: person.group || "",
+            offDays: person.offDays || [],
+            annualTotal: 15,
+          });
+          return;
+        }
+        // 기존 팀원: 비어 있는 직급·부서·세부구분·고정 휴무만 엑셀 값으로 채운다(직접 설정한 값은 유지)
+        nextMembers = nextMembers.map((mm) => {
+          if (mm.name !== person.name) return mm;
+          const patch = {};
+          if (!mm.title && person.title) patch.title = person.title;
+          if (!normDept(mm.dept) && person.dept) patch.dept = person.dept;
+          if (!mm.group && person.group) patch.group = person.group;
+          if (!Array.isArray(mm.offDays) && person.offDays && person.offDays.length) patch.offDays = person.offDays;
+          return Object.keys(patch).length ? { ...mm, ...patch } : mm;
+        });
       });
     });
     const nameToId = {};
@@ -3455,8 +3613,16 @@ function App() {
   const applyLeaveImport = () => {
     if (!leavePreview) return;
     let nextMembers = [...members];
+    // 팀원 관리에 없는 사람은 부서·직급과 함께 자동 추가
     leavePreview.forEach((sheet) => {
-      const cutoffMonth = leaveCutoffFor(sheet, nextMembers);
+      sheet.people.forEach((p) => {
+        if (!nextMembers.some((mm) => mm.name === p.name)) {
+          nextMembers.push({ id: genId("mem"), name: p.name, title: p.title || "", dept: p.dept || DEFAULT_DEPT, annualTotal: 15 });
+        }
+      });
+    });
+    leavePreview.forEach((sheet) => {
+      const cutoffMonth = leaveCutoffFor(sheet);
       sheet.people.forEach((p) => {
         nextMembers = nextMembers.map((mm) => {
           if (mm.name !== p.name) return mm;
@@ -3471,7 +3637,7 @@ function App() {
             basis: sheet.basis || "",
             importedAt: toKey(new Date()),
           };
-          return { ...mm, leave, title: mm.title || p.title || "" };
+          return { ...mm, leave, title: mm.title || p.title || "", dept: mm.dept || p.dept || DEFAULT_DEPT };
         });
       });
     });
