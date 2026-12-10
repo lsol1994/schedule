@@ -23,7 +23,7 @@
 <script>
 // ─── 앱 버전 / 새 버전 감지 ───
 // 배포마다 이 값과 저장소 루트의 version.txt를 같은 값으로 올려야 함 (한쪽만 바꾸면 새 버전 감지가 안 됨)
-const APP_BUILD = '26_12_10_07';
+const APP_BUILD = '26_12_10_08';
 function checkForNewVersion() {
   fetch('version.txt?t=' + Date.now(), { cache: 'no-store' })
     .then(function (r) { return r.ok ? r.text() : null; })
@@ -1911,7 +1911,7 @@ function FilterBar({ members, filterMembers, filterTypes, filterDept, selectDept
   );
 }
 
-function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYear, compInfo }) {
+function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYear, leaveMonth, onShiftLeaveMonth, compInfo }) {
   const [open, setOpen] = useState(true);
   const [name, setName] = useState("");
   const [dept, setDept] = useState(defaultDept());
@@ -1960,6 +1960,16 @@ function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYea
       </div>
       {open && (
         <>
+          {leaveMonth ? (
+            <div className="flex items-center justify-between text-xs mb-2 px-2 py-1 rounded" style={{ backgroundColor: "#F9FAFB", color: "#4B5563" }}>
+              <span>연차 기준월</span>
+              <span className="flex items-center gap-1">
+                <button type="button" onClick={() => onShiftLeaveMonth && onShiftLeaveMonth(-1)} className="px-1.5 font-bold" style={{ color: "#6B7280" }} title="이전 달">‹</button>
+                <b style={{ color: "#111827" }}>{leaveYear}년 {leaveMonth}월 말</b>
+                <button type="button" onClick={() => onShiftLeaveMonth && onShiftLeaveMonth(1)} className="px-1.5 font-bold" style={{ color: "#6B7280" }} title="다음 달">›</button>
+              </span>
+            </div>
+          ) : null}
           <div className="space-y-1.5 mb-3">
             {groupByDept(members).map((g) => (
               <div key={g.dept}>
@@ -2009,14 +2019,19 @@ function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYea
                       const li = leaveInfo && leaveInfo[m.id];
                       if (!li || !li.hasData) return <span style={{ color: "#9CA3AF" }}>(연 {m.annualTotal}일)</span>;
                       const neg = li.remaining < 0;
+                      const rm = li.refMonth;
+                      const fromExcel = rm <= li.ld.cutoffMonth;
                       const tip =
-                        `${leaveYear}년 연초 잔여(잔여+추가분) ${fmtDays(li.ld.base)}일 − 사용 ${fmtDays(li.used)}일` +
-                        `\n1~${li.ld.cutoffMonth}월: 연차 엑셀 실적, 이후: 팀 스케쥴 연차/반차(오늘까지)` +
-                        (li.planned !== li.remaining ? `\n이후 예정 포함 시 ${fmtDays(li.planned)}일` : "");
+                        `${leaveYear}년 ${rm}월 말 기준` +
+                        `\n연초 잔여 ${fmtDays(li.ld.base)}일` +
+                        (rm > 1 ? `\n− 1~${rm - 1}월 사용 ${fmtDays(li.prevUsed)}일 = 전월 잔여 ${fmtDays(li.prevRemaining)}일` : "") +
+                        `\n− ${rm}월 사용 ${fmtDays(li.thisMonth)}일 (${fromExcel ? "연차 엑셀 실적" : "팀 스케쥴 연차/반차"})` +
+                        `\n= 잔여 ${fmtDays(li.remaining)}일` +
+                        `\n(1~${li.ld.cutoffMonth}월은 연차 엑셀 실적, 이후는 팀 스케쥴)`;
                       return (
                         <span title={tip} style={{ color: neg ? "#DC2626" : "#0F766E", fontWeight: 600 }}>
                           잔여 {fmtDays(li.remaining)}일
-                          {li.planned !== li.remaining && <span style={{ color: "#9CA3AF", fontWeight: 400 }}> (예정 포함 {fmtDays(li.planned)})</span>}
+                          <span style={{ color: "#9CA3AF", fontWeight: 400 }}> ({rm}월 {fmtDays(li.thisMonth)})</span>
                         </span>
                       );
                     })()}
@@ -3685,22 +3700,35 @@ function App() {
     return map;
   }, [holidays]);
 
-  // 팀원별 잔여 연차 (올해 기준): 연차 엑셀 실적(반영월까지) + 팀 스케쥴 연차/반차(이후)
-  const leaveYear = new Date().getFullYear();
+  // 팀원별 잔여 연차 (기준월 말일 기준): 전월까지 실적(엑셀 반영월까지는 엑셀, 이후 팀 스케쥴) + 당월 연차/반차
+  // 기준월은 달력에서 보고 있는 달을 따라가고, 팀원 관리에서 ‹ › 로 바꿀 수 있다.
+  const [leaveRef, setLeaveRef] = useState(() => ({ y: currentDate.getFullYear(), m: currentDate.getMonth() + 1 }));
+  const calY = currentDate.getFullYear();
+  const calM = currentDate.getMonth() + 1;
+  useEffect(() => {
+    setLeaveRef({ y: calY, m: calM });
+  }, [calY, calM]);
+  const shiftLeaveRef = (d) =>
+    setLeaveRef((r) => {
+      const t = new Date(r.y, r.m - 1 + d, 1);
+      return { y: t.getFullYear(), m: t.getMonth() + 1 };
+    });
+  const leaveYear = leaveRef.y;
   const leaveInfo = useMemo(() => {
     const info = {};
-    const today = new Date();
+    const monthEnd = new Date(leaveRef.y, leaveRef.m, 0);
     members.forEach((m) => {
-      const now = computeLeaveSummary(m, leaveYear, schedules, holidayMap, today);
-      if (!now.hasData) {
-        info[m.id] = now;
+      const s = computeLeaveSummary(m, leaveRef.y, schedules, holidayMap, monthEnd);
+      if (!s.hasData) {
+        info[m.id] = s;
         return;
       }
-      const all = computeLeaveSummary(m, leaveYear, schedules, holidayMap, null);
-      info[m.id] = { ...now, planned: all.remaining };
+      const thisMonth = s.monthly[leaveRef.m - 1] || 0;
+      const prevUsed = Math.round((s.used - thisMonth) * 10) / 10;
+      info[m.id] = { ...s, thisMonth, prevUsed, prevRemaining: Math.round((s.ld.base - prevUsed) * 10) / 10, refMonth: leaveRef.m };
     });
     return info;
-  }, [members, schedules, holidayMap, leaveYear]);
+  }, [members, schedules, holidayMap, leaveRef.y, leaveRef.m]);
 
   // 팀원별 대휴 상계 잔여: 휴일근무(연차)↔대휴/연, 휴일근무(반차)↔대휴/반
   const compInfo = useMemo(() => {
@@ -4532,7 +4560,7 @@ function App() {
             </div>
           </div>
           <div className="lg:col-span-1 space-y-4">
-            <MemberManager members={members} onAdd={addMember} onUpdate={updateMember} onDelete={deleteMember} leaveInfo={leaveInfo} leaveYear={leaveYear} compInfo={compInfo} />
+            <MemberManager members={members} onAdd={addMember} onUpdate={updateMember} onDelete={deleteMember} leaveInfo={leaveInfo} leaveYear={leaveYear} leaveMonth={leaveRef.m} onShiftLeaveMonth={shiftLeaveRef} compInfo={compInfo} />
             <HolidayManager holidays={holidays} onAdd={addHoliday} onDelete={deleteHoliday} settings={settings} sync={holidaySync} onSaveKey={saveHolidayKey} onSyncNow={() => runHolidaySync(true)} />
             <RecurringEventManager recurringEvents={recurringEvents} onAdd={addRecurringEvent} onUpdate={updateRecurringEvent} onDelete={deleteRecurringEvent} />
           </div>
