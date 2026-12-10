@@ -23,7 +23,7 @@
 <script>
 // ─── 앱 버전 / 새 버전 감지 ───
 // 배포마다 이 값과 저장소 루트의 version.txt를 같은 값으로 올려야 함 (한쪽만 바꾸면 새 버전 감지가 안 됨)
-const APP_BUILD = '26_11_23_01';
+const APP_BUILD = '26_12_10_01';
 function checkForNewVersion() {
   fetch('version.txt?t=' + Date.now(), { cache: 'no-store' })
     .then(function (r) { return r.ok ? r.text() : null; })
@@ -251,7 +251,7 @@ function seedData() {
 // ------------- excel import (계획 sheet -> schedules) -------------
 const EXCEL_TARGET_DEPT = "경영지원실";
 
-function parseExcelWorkbook(workbook, existingMembers) {
+function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
   const results = [];
   workbook.SheetNames.forEach((sheetName) => {
     if (!sheetName.includes("계획")) return;
@@ -301,16 +301,30 @@ function parseExcelWorkbook(workbook, existingMembers) {
         newNames.push(name);
       }
       const classified = [];
+      // 토·일·공휴일: 휴무 표시가 있으면 기본 휴무라 따로 등록하지 않고,
+      // 휴무 표시가 없으면(빈칸) 그날 근무한 것이므로 휴일근무(연차)로 등록한다.
+      // 단, 이 사람 행이 통째로 비어 있으면(아직 작성 전) 휴일근무를 만들지 않는다.
+      const markByDay = {};
+      info.marks.forEach(({ day, mark }) => (markByDay[day] = mark));
+      const rowFilled = info.marks.length > 0;
+      const daysInMonth = new Date(year, month, 0).getDate();
+      dayCols.forEach(({ day }) => {
+        if (day > daysInMonth || markByDay[day] !== undefined || !rowFilled) return;
+        if (isNonWorkingDay(toKey(new Date(year, month - 1, day)), holidayMap)) {
+          classified.push({ day, type: "휴일근무", isHolidayWork: true, holidayWorkUnit: "full" });
+        }
+      });
       [...info.marks]
         .sort((a, b) => a.day - b.day)
         .forEach(({ day, mark }) => {
           const dateObj = new Date(year, month - 1, day);
-          const dow = dateObj.getDay();
+          if (day > daysInMonth) return;
+          if (isNonWorkingDay(toKey(dateObj), holidayMap)) return; // 주말·공휴일 휴무는 표시하지 않음
           let type = null;
           let isHolidayWork = false;
           if (mark === "●") {
-            type = dow === 0 || dow === 6 ? "휴무" : "대체휴무(연차)";
-            isHolidayWork = type === "대체휴무(연차)";
+            type = "대체휴무(연차)";
+            isHolidayWork = true;
           } else if (mark === "★") {
             unrecognized.push({ name, day, mark });
             return;
@@ -325,13 +339,14 @@ function parseExcelWorkbook(workbook, existingMembers) {
           classified.push({ day, type, isHolidayWork });
         });
 
+      classified.sort((a, b) => a.day - b.day);
       const ranges = [];
       classified.forEach((c) => {
         const last = ranges[ranges.length - 1];
         if (last && last.type === c.type && last.isHolidayWork === c.isHolidayWork && c.day === last.endDay + 1) {
           last.endDay = c.day;
         } else {
-          ranges.push({ type: c.type, isHolidayWork: c.isHolidayWork, startDay: c.day, endDay: c.day });
+          ranges.push({ type: c.type, isHolidayWork: c.isHolidayWork, holidayWorkUnit: c.holidayWorkUnit, startDay: c.day, endDay: c.day });
         }
       });
 
@@ -341,6 +356,7 @@ function parseExcelWorkbook(workbook, existingMembers) {
         ranges: ranges.map((r) => ({
           type: r.type,
           isHolidayWork: r.isHolidayWork,
+          ...(r.holidayWorkUnit ? { holidayWorkUnit: r.holidayWorkUnit } : {}),
           startDate: toKey(new Date(year, month - 1, r.startDay)),
           endDate: toKey(new Date(year, month - 1, r.endDay)),
         })),
@@ -363,8 +379,50 @@ function parseExcelWorkbook(workbook, existingMembers) {
 
 // ===== EXPORT_BLOCK_START =====
 // ------------- 엑셀 다운로드(휴무 실적/계획 + 연차) & 연차 잔여 -------------
-// 팀 스케쥴에 등록된 팀원 = 경영지원실. (공장·제조/유통 인원은 팀 스케쥴에 없으므로 자동 제외)
+// 팀 스케쥴에 등록된 팀원 = 경영지원실.
+// 공장(제조/유통 사업본부) 인원은 팀 스케쥴에 없으므로, 정해진 고정 휴무 요일로 ●를 채워 아래에 같이 넣는다.
 const EXPORT_DEPT_LABEL = "경영지원실";
+const FACTORY_DEPT_LABEL = "제조/유통\n사업본부";
+// offDays: 고정 휴무 요일(0=일 … 6=토). 원본 양식 기준 토요일 고정, 공휴일은 휴무로 치지 않음.
+const DEFAULT_FACTORY_STAFF = [
+  { id: "fac_kimhc", group: "총괄", name: "김환충", title: "본부장", offDays: [6] },
+  { id: "fac_hass", group: "유통", name: "하성수", title: "부장", offDays: [6] },
+];
+const FACTORY_STORE_KEY = "team_schedule_factory_v1";
+function loadFactoryStaff() {
+  try {
+    const raw = window.localStorage.getItem(FACTORY_STORE_KEY);
+    if (!raw) return DEFAULT_FACTORY_STAFF.map((f) => ({ ...f, enabled: true }));
+    const saved = JSON.parse(raw) || {};
+    return DEFAULT_FACTORY_STAFF.map((f) => {
+      const o = saved[f.id] || {};
+      const offDays = Array.isArray(o.offDays) ? o.offDays.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6) : f.offDays;
+      return { ...f, offDays, enabled: o.enabled !== false };
+    });
+  } catch (e) {
+    return DEFAULT_FACTORY_STAFF.map((f) => ({ ...f, enabled: true }));
+  }
+}
+function saveFactoryStaff(list) {
+  try {
+    const out = {};
+    list.forEach((f) => (out[f.id] = { offDays: f.offDays, enabled: f.enabled }));
+    window.localStorage.setItem(FACTORY_STORE_KEY, JSON.stringify(out));
+  } catch (e) {
+    /* 저장 실패 시 다음에 기본값 사용 */
+  }
+}
+// 공장 인원 한 달 표시값: 고정 휴무 요일만 ●
+function buildFactoryMarks(year, month, offDays) {
+  const daysInMonth = new Date(year, month, 0).getDate();
+  const set = new Set(offDays || []);
+  const marks = [];
+  for (let d = 1; d <= 31; d++) {
+    if (d > daysInMonth) marks.push(null);
+    else marks.push(set.has(new Date(year, month - 1, d).getDay()) ? "●" : "");
+  }
+  return marks;
+}
 const DEFAULT_TITLES = { 김경완: "상무", 김효주: "과장", 이솔: "대리", 장윤희: "과장" };
 const EXCELJS_CDN = "https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js";
 const DAY_MARK_LEGEND = [
@@ -797,6 +855,7 @@ function addMonthSheet(wb, { year, month, kind, rows, holidayMap, holidayWorkTot
     ws.getRow(r).height = 16.5;
     ws.getCell(r, 3).value = p.name;
     ws.getCell(r, 4).value = p.title;
+    if (p.group) ws.getCell(r, 2).value = p.group;
     styleCell(ws.getCell(r, 1), { bold: true });
     styleCell(ws.getCell(r, 2), { bold: true });
     styleCell(ws.getCell(r, 3));
@@ -814,9 +873,17 @@ function addMonthSheet(wb, { year, month, kind, rows, holidayMap, holidayWorkTot
     note.value = p.note || null;
     styleCell(note, { align: { horizontal: "left", vertical: "middle", wrapText: true } });
   });
-  if (rows.length > 0) {
-    ws.mergeCells(startRow, 1, startRow + rows.length - 1, 2);
+  // 구분 병합: 경영지원실은 A:B, 공장(제조/유통)은 A만 병합하고 B에 총괄/유통
+  const teamCount = rows.filter((p) => !p.factory).length;
+  if (teamCount > 0) {
+    ws.mergeCells(startRow, 1, startRow + teamCount - 1, 2);
     ws.getCell(startRow, 1).value = EXPORT_DEPT_LABEL;
+  }
+  const facCount = rows.length - teamCount;
+  if (facCount > 0) {
+    const fr = startRow + teamCount;
+    if (facCount > 1) ws.mergeCells(fr, 1, fr + facCount - 1, 1);
+    ws.getCell(fr, 1).value = FACTORY_DEPT_LABEL;
   }
   DAY_MARK_LEGEND.forEach(([mk, label], i) => {
     const r = startRow + i;
@@ -923,12 +990,16 @@ function addLeaveSheet(wb, { year, rows, basisText }) {
   return ws;
 }
 
-function buildMonthRows(year, month, members, schedules, holidayMap, autoWeekend) {
+function buildMonthRows(year, month, members, schedules, holidayMap, autoWeekend, factoryStaff) {
   let holidayWorkTotal = 0;
   const rows = members.map((m) => {
     const { marks, holidayWorkDays, holidayWork } = buildMonthMarks(year, month, m.id, schedules, holidayMap, autoWeekend);
     holidayWorkTotal += holidayWorkDays;
     return { name: m.name, title: memberTitle(m), marks, note: monthNote(marks.filter((x) => x !== null), holidayWork) };
+  });
+  // 공장 인원은 대휴발생 합계에 넣지 않는다(원본 양식과 동일)
+  (factoryStaff || []).forEach((f) => {
+    rows.push({ factory: true, group: f.group, name: f.name, title: f.title, marks: buildFactoryMarks(year, month, f.offDays), note: "" });
   });
   return { rows, holidayWorkTotal };
 }
@@ -958,7 +1029,7 @@ function leaveBasisText(rows, year, refDate) {
 }
 
 // mode: "month" | "year"
-async function generateScheduleWorkbook({ mode, year, month, members, schedules, holidayMap, autoWeekend, today }) {
+async function generateScheduleWorkbook({ mode, year, month, members, schedules, holidayMap, autoWeekend, today, factoryStaff }) {
   const ExcelJSLib = await loadExcelJS();
   const wb = new ExcelJSLib.Workbook();
   wb.creator = "팀 스케줄 캘린더";
@@ -968,16 +1039,16 @@ async function generateScheduleWorkbook({ mode, year, month, members, schedules,
   if (mode === "month") {
     const nY = month === 12 ? year + 1 : year;
     const nM = month === 12 ? 1 : month + 1;
-    const cur = buildMonthRows(year, month, members, schedules, holidayMap, autoWeekend);
+    const cur = buildMonthRows(year, month, members, schedules, holidayMap, autoWeekend, factoryStaff);
     addMonthSheet(wb, { year, month, kind: "실적", rows: cur.rows, holidayMap, holidayWorkTotal: cur.holidayWorkTotal });
-    const nxt = buildMonthRows(nY, nM, members, schedules, holidayMap, autoWeekend);
+    const nxt = buildMonthRows(nY, nM, members, schedules, holidayMap, autoWeekend, factoryStaff);
     addMonthSheet(wb, { year: nY, month: nM, kind: "계획", rows: nxt.rows, holidayMap, holidayWorkTotal: nxt.holidayWorkTotal });
     refDate = new Date(year, month, 0); // 선택한 달 말일까지 실적
     fileName = `${year}년 ${pad(month)}월 실적 및 ${nY}년 ${pad(nM)}월 계획(본사).xlsx`;
   } else {
     for (let m = 1; m <= 12; m++) {
       const isPast = year < now.getFullYear() || (year === now.getFullYear() && m <= now.getMonth() + 1);
-      const b = buildMonthRows(year, m, members, schedules, holidayMap, autoWeekend);
+      const b = buildMonthRows(year, m, members, schedules, holidayMap, autoWeekend, factoryStaff);
       addMonthSheet(wb, { year, month: m, kind: isPast ? "실적" : "계획", rows: b.rows, holidayMap, holidayWorkTotal: b.holidayWorkTotal });
     }
     refDate = year < now.getFullYear() ? new Date(year, 11, 31) : now;
@@ -2576,9 +2647,11 @@ function ExcelExportModal({ open, onClose, members, schedules, holidayMap, defau
   const [month, setMonth] = useState(defaultDate.getMonth() + 1);
   const [selected, setSelected] = useState(new Set());
   const [autoWeekend, setAutoWeekend] = useState(true);
+  const [factory, setFactory] = useState(() => loadFactoryStaff());
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (!open) return;
+    setFactory(loadFactoryStaff());
     setYear(defaultDate.getFullYear());
     setMonth(defaultDate.getMonth() + 1);
     setSelected(new Set(members.map((m) => m.id)));
@@ -2594,6 +2667,14 @@ function ExcelExportModal({ open, onClose, members, schedules, holidayMap, defau
     next.has(id) ? next.delete(id) : next.add(id);
     setSelected(next);
   };
+  const updateFactory = (id, patch) => setFactory((prev) => prev.map((f) => (f.id === id ? { ...f, ...patch } : f)));
+  const toggleFactoryDay = (id, dow) => {
+    const f = factory.find((x) => x.id === id);
+    if (!f) return;
+    const set = new Set(f.offDays);
+    set.has(dow) ? set.delete(dow) : set.add(dow);
+    updateFactory(id, { offDays: [...set].sort((a, b) => a - b) });
+  };
   const run = async () => {
     const chosen = members.filter((m) => selected.has(m.id));
     if (chosen.length === 0) {
@@ -2602,7 +2683,9 @@ function ExcelExportModal({ open, onClose, members, schedules, holidayMap, defau
     }
     setBusy(true);
     try {
-      const { buffer, fileName } = await generateScheduleWorkbook({ mode, year, month, members: chosen, schedules, holidayMap, autoWeekend });
+      saveFactoryStaff(factory);
+      const factoryStaff = factory.filter((f) => f.enabled);
+      const { buffer, fileName } = await generateScheduleWorkbook({ mode, year, month, members: chosen, schedules, holidayMap, autoWeekend, factoryStaff });
       downloadBuffer(buffer, fileName);
       onClose();
     } catch (err) {
@@ -2653,9 +2736,31 @@ function ExcelExportModal({ open, onClose, members, schedules, holidayMap, defau
               ))}
             </div>
           </div>
+          <div>
+            <p className="font-semibold mb-1.5">공장 인원 <span style={{ color: "#9CA3AF", fontWeight: 400 }}>· 구분: 제조/유통 사업본부 · 고정 휴무 요일에 ● 자동 표시</span></p>
+            <div className="space-y-1.5">
+              {factory.map((f) => (
+                <div key={f.id} className="flex flex-wrap items-center gap-2">
+                  <label className="flex items-center gap-1.5 cursor-pointer" style={{ minWidth: 120 }}>
+                    <input type="checkbox" checked={f.enabled} onChange={(e) => updateFactory(f.id, { enabled: e.target.checked })} />
+                    {f.name} {f.title} <span style={{ color: "#9CA3AF" }}>({f.group})</span>
+                  </label>
+                  <div className="flex gap-0.5">
+                    {WEEKDAYS.map((w, dow) => {
+                      const on = f.offDays.includes(dow);
+                      return (
+                        <button key={dow} type="button" disabled={!f.enabled} onClick={() => toggleFactoryDay(f.id, dow)} className="text-xs w-6 h-6 rounded border disabled:opacity-40" style={on ? { backgroundColor: ACCENT, color: "#fff", borderColor: ACCENT } : { backgroundColor: "#fff", color: dow === 0 ? "#DC2626" : dow === 6 ? "#2563EB" : "#6B7280", borderColor: "#E5E7EB" }}>{w}</button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <p className="mt-1" style={{ color: "#9CA3AF" }}>공장 인원은 공휴일을 따로 휴무로 치지 않고, 연차 등은 팀 스케쥴에 없어서 다운로드 후 직접 적어 주세요. 요일 설정은 이 브라우저에 기억돼요.</p>
+          </div>
           <label className="flex items-start gap-1.5 cursor-pointer">
             <input type="checkbox" checked={autoWeekend} onChange={(e) => setAutoWeekend(e.target.checked)} className="mt-0.5" />
-            <span>주말·공휴일은 자동으로 ●(휴무) 표시 <span style={{ color: "#9CA3AF" }}>— '휴일근무'로 등록한 날은 빈칸(근무)으로 남겨요</span></span>
+            <span>{EXPORT_DEPT_LABEL} 주말·공휴일은 자동으로 ●(휴무) 표시 <span style={{ color: "#9CA3AF" }}>— '휴일근무'로 등록한 날은 빈칸(근무)으로 남겨요</span></span>
           </label>
           <p style={{ color: "#9CA3AF" }}>표시 기준: 휴무·대체휴무(연차) ●, 연차, 반차, 대체휴무(반차) ◐, 경조휴무 경조, 무급 ★. 외부/내부일정은 넣지 않아요. 대휴발생은 휴일근무 연차 1·반차 0.5로 합산해요.</p>
         </div>
@@ -3281,7 +3386,7 @@ function App() {
     try {
       const buf = await file.arrayBuffer();
       const wb = XLSX.read(buf, { type: "array" });
-      const results = parseExcelWorkbook(wb, members);
+      const results = parseExcelWorkbook(wb, members, holidayMap);
       const leaveResults = parseLeaveWorkbook(wb);
       if (results.length === 0 && leaveResults.length === 0) {
         alert('"계획" 시트(휴무 계획)나 연차 사용 시트에서 "경영지원실" 데이터를 찾지 못했습니다. 파일 구조를 확인해 주세요.');
@@ -3333,6 +3438,7 @@ function App() {
             type: r.type,
             note: "",
             isHolidayWork: r.isHolidayWork,
+            ...(r.holidayWorkUnit ? { holidayWorkUnit: r.holidayWorkUnit } : {}),
             importBatch: sheet.batchKey,
           });
         });
