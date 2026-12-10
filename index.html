@@ -23,7 +23,7 @@
 <script>
 // ─── 앱 버전 / 새 버전 감지 ───
 // 배포마다 이 값과 저장소 루트의 version.txt를 같은 값으로 올려야 함 (한쪽만 바꾸면 새 버전 감지가 안 됨)
-const APP_BUILD = '26_12_10_03';
+const APP_BUILD = '26_12_10_04';
 function checkForNewVersion() {
   fetch('version.txt?t=' + Date.now(), { cache: 'no-store' })
     .then(function (r) { return r.ok ? r.text() : null; })
@@ -2689,125 +2689,137 @@ function ChangePasswordModal({ open, onClose }) {
   );
 }
 
-function ExcelImportModal({ preview, busy, onCancel, onConfirm }) {
-  if (!preview) return null;
+function ExcelImportSection({ preview }) {
+  if (!preview || preview.length === 0) return null;
   const totalEntries = preview.reduce((acc, s) => acc + s.people.reduce((a2, p) => a2 + p.ranges.length, 0), 0);
   const allNewNames = [...new Set(preview.flatMap((s) => s.people.filter((p) => p.isNew).map((p) => `${p.name}(${s.deptName}${p.offDays && p.offDays.length ? " · " + offDaysLabel(p.offDays) : ""})`)))];
   const allUnrecognized = preview.flatMap((s) => s.unrecognized);
   return (
-    <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4" onClick={onCancel}>
-      <div className="bg-white rounded-xl shadow-xl w-full max-w-lg p-6 overflow-y-auto" style={{ maxHeight: "85vh" }} onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between mb-4">
-          <h3 className="text-base font-bold" style={{ color: "#111827" }}>엑셀 일정 반영 확인 <span style={{ color: ACCENT }}>· {siteLabel()}</span></h3>
-          <button onClick={onCancel} className="p-1 -m-1"><X size={18} color="#9CA3AF" /></button>
-        </div>
-
-        <div className="space-y-3 text-xs" style={{ color: "#374151" }}>
-          {preview.map((sheet) => (
-            <div key={sheet.batchKey} className="border rounded p-3" style={{ borderColor: "#EEF0F3" }}>
-              <p className="font-bold mb-2">
-                {sheet.year}년 {sheet.month}월 · {sheet.deptName} <span style={{ color: "#9CA3AF", fontWeight: 400 }}>({sheet.sheetName})</span>
-              </p>
-              {sheet.people.map((p) => (
-                <p key={p.name} className="mb-1">
-                  <span className="font-semibold">{p.name}</span>
-                  {p.title ? ` (${p.title})` : ""} — {p.ranges.length}건
-                </p>
-              ))}
-            </div>
-          ))}
-
-          {preview.some((sh) => SITES.some((x) => x.id !== ACTIVE_SITE.id && sh.sheetName.includes(x.label))) && (
-            <div className="rounded p-3 font-semibold" style={{ backgroundColor: "#FEE2E2", color: "#DC2626" }}>
-              시트 이름에 다른 사이트 이름이 있어요. 지금 {siteLabel()}에 반영돼요 — 맞는 파일인지 확인해 주세요.
-            </div>
-          )}
-          {allNewNames.length > 0 && (
-            <div className="rounded p-3" style={{ backgroundColor: "#F0FDFA", color: "#0F766E" }}>
-              팀원 관리에 새로 추가: <span className="font-semibold">{allNewNames.join(", ")}</span> (엑셀의 부서·직급으로 등록되고 연차는 15일 기본값이에요. 팀원 관리에서 나중에 수정할 수 있어요)
-            </div>
-          )}
-
-          {allUnrecognized.length > 0 && (
-            <div className="rounded p-3" style={{ backgroundColor: "#FEF3C7", color: "#92400E" }}>
-              인식하지 못한 표시 {allUnrecognized.length}건이 있어 반영에서 제외돼요. 예: {allUnrecognized.slice(0, 4).map((u) => `${u.name} ${u.day}일 "${u.mark}"`).join(", ")}
-              {allUnrecognized.length > 4 ? " 등" : ""}
-            </div>
-          )}
-
-          <p style={{ color: "#6B7280" }}>
-            총 {totalEntries}건의 일정이 등록됩니다. 같은 연도·월·부서로 이미 가져온 적이 있다면 그때 가져온 항목은 이번 내용으로 교체돼요. 직접 등록한 개인 일정에는 영향을 주지 않아요.
+    <div className="space-y-3 text-xs" style={{ color: "#374151" }}>
+      {preview.map((sheet) => (
+        <div key={sheet.batchKey} className="border rounded p-3" style={{ borderColor: "#EEF0F3" }}>
+          <p className="font-bold mb-2">
+            {sheet.year}년 {sheet.month}월 · {sheet.deptName} <span style={{ color: "#9CA3AF", fontWeight: 400 }}>({sheet.sheetName})</span>
           </p>
+          {sheet.people.map((p) => (
+            <p key={p.name} className="mb-1">
+              <span className="font-semibold">{p.name}</span>
+              {p.title ? ` (${p.title})` : ""} — {p.ranges.length}건
+            </p>
+          ))}
         </div>
+      ))}
 
-        <div className="flex items-center justify-end gap-2 mt-5">
-          <button onClick={onCancel} className="text-xs font-semibold px-3 py-2 rounded border" style={{ borderColor: "#E5E7EB", color: "#374151" }}>취소</button>
-          <button onClick={onConfirm} disabled={busy} className="text-xs font-semibold px-3 py-2 rounded text-white disabled:opacity-50" style={{ backgroundColor: ACCENT }}>
-            {busy ? "반영 중..." : "반영하기"}
-          </button>
+      {preview.some((sh) => SITES.some((x) => x.id !== ACTIVE_SITE.id && sh.sheetName.includes(x.label))) && (
+        <div className="rounded p-3 font-semibold" style={{ backgroundColor: "#FEE2E2", color: "#DC2626" }}>
+          시트 이름에 다른 사이트 이름이 있어요. 지금 {siteLabel()}에 반영돼요 — 맞는 파일인지 확인해 주세요.
         </div>
-      </div>
+      )}
+      {allNewNames.length > 0 && (
+        <div className="rounded p-3" style={{ backgroundColor: "#F0FDFA", color: "#0F766E" }}>
+          팀원 관리에 새로 추가: <span className="font-semibold">{allNewNames.join(", ")}</span> (엑셀의 부서·직급으로 등록되고 연차는 15일 기본값이에요. 팀원 관리에서 나중에 수정할 수 있어요)
+        </div>
+      )}
+
+      {allUnrecognized.length > 0 && (
+        <div className="rounded p-3" style={{ backgroundColor: "#FEF3C7", color: "#92400E" }}>
+          인식하지 못한 표시 {allUnrecognized.length}건이 있어 반영에서 제외돼요. 예: {allUnrecognized.slice(0, 4).map((u) => `${u.name} ${u.day}일 "${u.mark}"`).join(", ")}
+          {allUnrecognized.length > 4 ? " 등" : ""}
+        </div>
+      )}
+
+      <p style={{ color: "#6B7280" }}>
+        총 {totalEntries}건의 일정이 등록됩니다. 같은 연도·월·부서로 이미 가져온 적이 있다면 그때 가져온 항목은 이번 내용으로 교체돼요. 직접 등록한 개인 일정에는 영향을 주지 않아요.
+      </p>
     </div>
   );
 }
 
-function LeaveImportModal({ preview, members, onCancel, onConfirm }) {
-  if (!preview) return null;
+function LeaveImportSection({ preview, members, pendingNames = [] }) {
+  if (!preview || preview.length === 0) return null;
+  return (
+    <div className="space-y-3 text-xs" style={{ color: "#374151" }}>
+      {preview.map((sheet) => {
+        const cutoff = leaveCutoffFor(sheet);
+        const matched = sheet.people;
+        const added = sheet.people.filter((p) => !members.some((m) => m.name === p.name) && !pendingNames.includes(p.name));
+        return (
+          <div key={sheet.sheetName} className="border rounded p-3" style={{ borderColor: "#EEF0F3" }}>
+            <p className="font-bold mb-1">
+              {sheet.year}년 · {sheet.sheetName} <span style={{ color: "#9CA3AF", fontWeight: 400 }}>{sheet.basis}</span>
+            </p>
+            <p className="mb-2" style={{ color: "#6B7280" }}>1~{cutoff}월은 이 엑셀의 실적을, {cutoff + 1}월부터는 팀 스케쥴의 연차/반차를 사용해서 잔여를 계산해요.</p>
+            <table className="w-full text-xs">
+              <thead>
+                <tr style={{ color: "#6B7280" }}>
+                  <th className="text-left py-1">이름</th>
+                  <th className="text-right py-1">연초 잔여(A)</th>
+                  <th className="text-right py-1">1~{cutoff}월 사용</th>
+                  <th className="text-right py-1">잔여</th>
+                </tr>
+              </thead>
+              <tbody>
+                {matched.map((p) => {
+                  const used = p.actual.slice(0, cutoff).reduce((a, b) => a + b, 0);
+                  const rem = Math.round((p.base - used) * 10) / 10;
+                  return (
+                    <tr key={p.name} className="border-t" style={{ borderColor: "#F3F4F6" }}>
+                      <td className="py-1 font-semibold">{p.name}{p.title ? ` (${p.title})` : ""}</td>
+                      <td className="text-right py-1">{fmtDays(p.base)}</td>
+                      <td className="text-right py-1">{fmtDays(used)}</td>
+                      <td className="text-right py-1 font-semibold" style={{ color: rem < 0 ? "#DC2626" : "#0F766E" }}>{fmtDays(rem)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            {added.length > 0 && (
+              <p className="mt-2 rounded p-2" style={{ backgroundColor: "#F0FDFA", color: "#0F766E" }}>
+                팀원 관리에 새로 추가: <span className="font-semibold">{added.map((p) => `${p.name}(${p.dept})`).join(", ")}</span>
+              </p>
+            )}
+          </div>
+        );
+      })}
+      <p style={{ color: "#6B7280" }}>잔여 연차는 팀원 관리에 바로 표시돼요. 같은 연도 값이 이미 있으면 이번 값으로 교체돼요.</p>
+    </div>
+  );
+}
+
+// 엑셀 업로드 확인(한 번에): 여러 파일·휴무 계획·연차를 한 창에서 확인하고 한 번에 반영
+function UploadReviewModal({ upload, busy, members, onCancel, onConfirm }) {
+  if (!upload) return null;
+  const pendingNames = (upload.schedule || []).flatMap((sh) => sh.people.filter((p) => p.isNew).map((p) => p.name));
   return (
     <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4" onClick={onCancel}>
       <div className="bg-white rounded-xl shadow-xl w-full max-w-lg p-6 overflow-y-auto" style={{ maxHeight: "85vh" }} onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between mb-4">
-          <h3 className="text-base font-bold" style={{ color: "#111827" }}>연차 잔여 반영 확인 <span style={{ color: ACCENT }}>· {siteLabel()}</span></h3>
+        <div className="flex items-center justify-between mb-3">
+          <h3 className="text-base font-bold" style={{ color: "#111827" }}>엑셀 반영 확인 <span style={{ color: ACCENT }}>· {siteLabel()}</span></h3>
           <button onClick={onCancel} className="p-1 -m-1"><X size={18} color="#9CA3AF" /></button>
         </div>
-        <div className="space-y-3 text-xs" style={{ color: "#374151" }}>
-          {preview.map((sheet) => {
-            const cutoff = leaveCutoffFor(sheet);
-            const matched = sheet.people;
-            const added = sheet.people.filter((p) => !members.some((m) => m.name === p.name));
-            return (
-              <div key={sheet.sheetName} className="border rounded p-3" style={{ borderColor: "#EEF0F3" }}>
-                <p className="font-bold mb-1">
-                  {sheet.year}년 · {sheet.sheetName} <span style={{ color: "#9CA3AF", fontWeight: 400 }}>{sheet.basis}</span>
-                </p>
-                <p className="mb-2" style={{ color: "#6B7280" }}>1~{cutoff}월은 이 엑셀의 실적을, {cutoff + 1}월부터는 팀 스케쥴의 연차/반차를 사용해서 잔여를 계산해요.</p>
-                <table className="w-full text-xs">
-                  <thead>
-                    <tr style={{ color: "#6B7280" }}>
-                      <th className="text-left py-1">이름</th>
-                      <th className="text-right py-1">연초 잔여(A)</th>
-                      <th className="text-right py-1">1~{cutoff}월 사용</th>
-                      <th className="text-right py-1">잔여</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {matched.map((p) => {
-                      const used = p.actual.slice(0, cutoff).reduce((a, b) => a + b, 0);
-                      const rem = Math.round((p.base - used) * 10) / 10;
-                      return (
-                        <tr key={p.name} className="border-t" style={{ borderColor: "#F3F4F6" }}>
-                          <td className="py-1 font-semibold">{p.name}{p.title ? ` (${p.title})` : ""}</td>
-                          <td className="text-right py-1">{fmtDays(p.base)}</td>
-                          <td className="text-right py-1">{fmtDays(used)}</td>
-                          <td className="text-right py-1 font-semibold" style={{ color: rem < 0 ? "#DC2626" : "#0F766E" }}>{fmtDays(rem)}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-                {added.length > 0 && (
-                  <p className="mt-2 rounded p-2" style={{ backgroundColor: "#F0FDFA", color: "#0F766E" }}>
-                    팀원 관리에 새로 추가: <span className="font-semibold">{added.map((p) => `${p.name}(${p.dept})`).join(", ")}</span>
-                  </p>
-                )}
-              </div>
-            );
-          })}
-          <p style={{ color: "#6B7280" }}>잔여 연차는 팀원 관리에 바로 표시돼요. 같은 연도 값이 이미 있으면 이번 값으로 교체돼요.</p>
+        <div className="text-xs mb-3 rounded p-2" style={{ backgroundColor: "#F9FAFB", color: "#4B5563" }}>
+          파일 {upload.files.length}개: {upload.files.join(", ")}
+          {upload.failed.length > 0 && (
+            <p className="mt-1" style={{ color: "#DC2626" }}>읽지 못했거나 반영할 시트가 없는 파일(제외): {upload.failed.join(", ")}</p>
+          )}
         </div>
+        {upload.schedule && upload.schedule.length > 0 && (
+          <div className="mb-4">
+            <p className="text-sm font-bold mb-2" style={{ color: "#111827" }}>휴무 계획 → 일정</p>
+            <ExcelImportSection preview={upload.schedule} />
+          </div>
+        )}
+        {upload.leave && upload.leave.length > 0 && (
+          <div className="mb-2">
+            <p className="text-sm font-bold mb-2" style={{ color: "#111827" }}>연차 → 잔여 연차</p>
+            <LeaveImportSection preview={upload.leave} members={members} pendingNames={pendingNames} />
+          </div>
+        )}
         <div className="flex items-center justify-end gap-2 mt-5">
           <button onClick={onCancel} className="text-xs font-semibold px-3 py-2 rounded border" style={{ borderColor: "#E5E7EB", color: "#374151" }}>취소</button>
-          <button onClick={onConfirm} className="text-xs font-semibold px-3 py-2 rounded text-white" style={{ backgroundColor: ACCENT }}>반영하기</button>
+          <button onClick={onConfirm} disabled={busy} className="text-xs font-semibold px-3 py-2 rounded text-white disabled:opacity-50" style={{ backgroundColor: ACCENT }}>
+            {busy ? "반영 중..." : "한 번에 반영하기"}
+          </button>
         </div>
       </div>
     </div>
@@ -3115,9 +3127,9 @@ function App() {
   const [pipRoot, setPipRoot] = useState(null);
   const [saveError, setSaveError] = useState(false);
   const [needsSeedConfirm, setNeedsSeedConfirm] = useState(false);
-  const [excelPreview, setExcelPreview] = useState(null);
+  const [uploadPreview, setUploadPreview] = useState(null); // { files, failed, schedule, leave }
   const [excelBusy, setExcelBusy] = useState(false);
-  const [leavePreview, setLeavePreview] = useState(null);
+  const [dragActive, setDragActive] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const fileInputRef = useRef(null);
 
@@ -3616,34 +3628,100 @@ function App() {
       .catch(() => setSaveError(true));
   };
 
-  const handleExcelFile = async (e) => {
-    const file = e.target.files && e.target.files[0];
-    e.target.value = "";
-    if (!file) return;
+  // 엑셀 여러 개를 한 번에 읽는다(파일 선택·드래그 공통). 휴무 계획·연차를 모아 확인 창 하나로 보여준다.
+  const isExcelFile = (f) => /\.(xlsx|xlsm|xls)$/i.test(f.name || "");
+  const processExcelFiles = async (fileList) => {
+    const all = Array.from(fileList || []);
+    if (all.length === 0) return;
+    const files = all.filter(isExcelFile);
+    const skipped = all.filter((f) => !isExcelFile(f)).map((f) => f.name);
+    if (files.length === 0) {
+      alert("엑셀 파일(.xlsx, .xls)만 올릴 수 있어요.");
+      return;
+    }
     setExcelBusy(true);
+    const scheduleByKey = new Map(); // 같은 연·월·부서가 여러 파일에 있으면 나중 파일 기준
+    const leave = [];
+    const used = [];
+    const failed = [...skipped];
     try {
-      const buf = await file.arrayBuffer();
-      const wb = XLSX.read(buf, { type: "array" });
-      const results = parseExcelWorkbook(wb, members, holidayMap);
-      const leaveResults = parseLeaveWorkbook(wb);
-      if (results.length === 0 && leaveResults.length === 0) {
-        alert('"계획" 시트(휴무 계획)나 연차 사용 시트에서 팀원 데이터를 찾지 못했습니다. 파일 구조를 확인해 주세요.');
-      } else {
-        if (results.length > 0) setExcelPreview(results);
-        if (leaveResults.length > 0) setLeavePreview(leaveResults);
+      for (const file of files) {
+        try {
+          const buf = await file.arrayBuffer();
+          const wb = XLSX.read(buf, { type: "array" });
+          const results = parseExcelWorkbook(wb, members, holidayMap);
+          const leaveResults = parseLeaveWorkbook(wb);
+          if (results.length === 0 && leaveResults.length === 0) {
+            failed.push(file.name);
+            continue;
+          }
+          results.forEach((r) => scheduleByKey.set(r.batchKey, r));
+          leave.push(...leaveResults);
+          used.push(file.name);
+        } catch (err) {
+          failed.push(file.name);
+        }
       }
-    } catch (err) {
-      alert("엑셀 파일을 읽는 중 문제가 발생했습니다. 파일 형식을 확인해 주세요.");
+      if (used.length === 0) {
+        alert('"계획" 시트(휴무 계획)나 연차 사용 시트에서 팀원 데이터를 찾지 못했습니다. 파일 구조를 확인해 주세요.\n' + failed.join(", "));
+        return;
+      }
+      const schedule = [...scheduleByKey.values()].sort((x, y) => x.year - y.year || x.month - y.month);
+      setUploadPreview({ files: used, failed, schedule, leave });
     } finally {
       setExcelBusy(false);
     }
   };
+  const handleExcelFile = async (e) => {
+    const list = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = "";
+    await processExcelFiles(list);
+  };
 
-  const applyExcelImport = () => {
-    if (!excelPreview) return;
-    setExcelBusy(true);
-    let nextMembers = [...members];
-    excelPreview.forEach((sheet) => {
+  // 드래그해서 놓기: 화면 어디든 엑셀 파일을 끌어오면 업로드
+  const dragDepth = useRef(0);
+  useEffect(() => {
+    const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files");
+    const onEnter = (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth.current += 1;
+      setDragActive(true);
+    };
+    const onOver = (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+    };
+    const onLeave = (e) => {
+      if (!hasFiles(e)) return;
+      dragDepth.current = Math.max(0, dragDepth.current - 1);
+      if (dragDepth.current === 0) setDragActive(false);
+    };
+    const onDrop = (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth.current = 0;
+      setDragActive(false);
+      if (excelBusy || uploadPreview) return;
+      processExcelFiles(e.dataTransfer.files);
+    };
+    window.addEventListener("dragenter", onEnter);
+    window.addEventListener("dragover", onOver);
+    window.addEventListener("dragleave", onLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragenter", onEnter);
+      window.removeEventListener("dragover", onOver);
+      window.removeEventListener("dragleave", onLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  });
+
+  // 휴무 계획 반영(순수 계산): 없는 팀원 추가 + 같은 배치 일정 교체
+  const mergeScheduleImport = (baseMembers, baseSchedules, preview) => {
+    let nextMembers = [...baseMembers];
+    preview.forEach((sheet) => {
       sheet.people.forEach((person) => {
         if (!nextMembers.some((mm) => mm.name === person.name)) {
           // 팀원 관리에 없는 사람: 엑셀의 부서·세부구분·직급·고정 휴무 요일로 자동 추가
@@ -3674,11 +3752,9 @@ function App() {
     nextMembers.forEach((mm) => {
       nameToId[mm.name] = mm.id;
     });
-
-    const batchKeys = excelPreview.map((s) => s.batchKey);
-    let nextSchedules = schedules.filter((s) => !batchKeys.includes(s.importBatch));
-
-    excelPreview.forEach((sheet) => {
+    const batchKeys = preview.map((sh) => sh.batchKey);
+    const nextSchedules = baseSchedules.filter((sc) => !batchKeys.includes(sc.importBatch));
+    preview.forEach((sheet) => {
       sheet.people.forEach((person) => {
         const memberId = nameToId[person.name];
         if (!memberId) return;
@@ -3697,32 +3773,26 @@ function App() {
         });
       });
     });
-
-    setMembers(nextMembers);
-    setSchedules(nextSchedules);
-    pushToFirebase({ members: nextMembers, schedules: nextSchedules });
-    setExcelBusy(false);
-    setExcelPreview(null);
+    return { members: nextMembers, schedules: nextSchedules };
   };
 
-  const applyLeaveImport = () => {
-    if (!leavePreview) return;
-    let nextMembers = [...members];
-    // 팀원 관리에 없는 사람은 부서·직급과 함께 자동 추가
-    leavePreview.forEach((sheet) => {
+  // 연차 반영(순수 계산): 없는 사람 추가 + 연도별 연차 값 저장
+  const mergeLeaveImport = (baseMembers, preview) => {
+    let nextMembers = [...baseMembers];
+    preview.forEach((sheet) => {
       sheet.people.forEach((p) => {
         if (!nextMembers.some((mm) => mm.name === p.name)) {
           nextMembers.push({ id: genId("mem"), name: p.name, title: p.title || "", dept: p.dept || defaultDept(), annualTotal: 15 });
         }
       });
     });
-    leavePreview.forEach((sheet) => {
+    preview.forEach((sheet) => {
       const cutoffMonth = leaveCutoffFor(sheet);
       sheet.people.forEach((p) => {
         nextMembers = nextMembers.map((mm) => {
           if (mm.name !== p.name) return mm;
-          const leave = { ...(mm.leave || {}) };
-          leave[String(sheet.year)] = {
+          const leaveMap = { ...(mm.leave || {}) };
+          leaveMap[String(sheet.year)] = {
             accrued: p.accrued === null ? 0 : p.accrued,
             usedBefore: p.usedBefore || 0,
             base: p.base,
@@ -3732,13 +3802,32 @@ function App() {
             basis: sheet.basis || "",
             importedAt: toKey(new Date()),
           };
-          return { ...mm, leave, title: mm.title || p.title || "", dept: mm.dept || p.dept || defaultDept() };
+          return { ...mm, leave: leaveMap, title: mm.title || p.title || "", dept: mm.dept || p.dept || defaultDept() };
         });
       });
     });
+    return nextMembers;
+  };
+
+  // 한 번에 반영: 휴무 계획 → 연차 순서로 계산해서 한 번만 저장
+  const applyUpload = () => {
+    if (!uploadPreview) return;
+    setExcelBusy(true);
+    let nextMembers = members;
+    let nextSchedules = schedules;
+    if (uploadPreview.schedule && uploadPreview.schedule.length) {
+      const r = mergeScheduleImport(nextMembers, nextSchedules, uploadPreview.schedule);
+      nextMembers = r.members;
+      nextSchedules = r.schedules;
+    }
+    if (uploadPreview.leave && uploadPreview.leave.length) {
+      nextMembers = mergeLeaveImport(nextMembers, uploadPreview.leave);
+    }
     setMembers(nextMembers);
-    pushToFirebase({ members: nextMembers });
-    setLeavePreview(null);
+    setSchedules(nextSchedules);
+    pushToFirebase({ members: nextMembers, schedules: nextSchedules });
+    setExcelBusy(false);
+    setUploadPreview(null);
   };
 
   const openPip = async () => {
@@ -3859,10 +3948,11 @@ function App() {
               <button onClick={() => setExportOpen(true)} className="text-xs font-semibold px-3 py-2 rounded border flex items-center gap-1" style={{ borderColor: "#E5E7EB", color: "#374151" }}>
                 <Download size={14} /> 엑셀 다운로드
               </button>
-              <input type="file" accept=".xlsx,.xls" ref={fileInputRef} onChange={handleExcelFile} className="hidden" />
+              <input type="file" accept=".xlsx,.xlsm,.xls" multiple ref={fileInputRef} onChange={handleExcelFile} className="hidden" />
               <button
                 onClick={() => fileInputRef.current && fileInputRef.current.click()}
                 disabled={excelBusy}
+                title="여러 파일을 한 번에 고를 수 있어요. 화면에 엑셀 파일을 끌어다 놓아도 돼요."
                 className="text-xs font-semibold px-3 py-2 rounded border flex items-center gap-1 disabled:opacity-50"
                 style={{ borderColor: "#E5E7EB", color: "#374151" }}
               >
@@ -4038,9 +4128,16 @@ function App() {
 
       <ChangePasswordModal open={changePasswordOpen} onClose={() => setChangePasswordOpen(false)} />
 
-      <ExcelImportModal preview={excelPreview} busy={excelBusy} onCancel={() => setExcelPreview(null)} onConfirm={applyExcelImport} />
-
-      {!excelPreview && <LeaveImportModal preview={leavePreview} members={members} onCancel={() => setLeavePreview(null)} onConfirm={applyLeaveImport} />}
+      <UploadReviewModal upload={uploadPreview} busy={excelBusy} members={members} onCancel={() => setUploadPreview(null)} onConfirm={applyUpload} />
+      {dragActive && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-6 pointer-events-none" style={{ backgroundColor: "rgba(15,118,110,0.12)" }}>
+          <div className="rounded-2xl border-4 border-dashed bg-white px-10 py-8 text-center shadow-xl" style={{ borderColor: ACCENT }}>
+            <Upload size={28} />
+            <p className="mt-2 text-base font-bold" style={{ color: "#111827" }}>여기에 엑셀 파일을 놓으세요</p>
+            <p className="mt-1 text-xs" style={{ color: "#6B7280" }}>여러 개 한 번에 가능 · 휴무 계획·연차 모두 · {siteLabel()}에 반영</p>
+          </div>
+        </div>
+      )}
 
       <ExcelExportModal open={exportOpen} onClose={() => setExportOpen(false)} members={members} schedules={schedules} holidayMap={holidayMap} defaultDate={currentDate} />
 
