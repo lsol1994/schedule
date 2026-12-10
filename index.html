@@ -23,7 +23,7 @@
 <script>
 // ─── 앱 버전 / 새 버전 감지 ───
 // 배포마다 이 값과 저장소 루트의 version.txt를 같은 값으로 올려야 함 (한쪽만 바꾸면 새 버전 감지가 안 됨)
-const APP_BUILD = '26_12_10_05';
+const APP_BUILD = '26_12_10_06';
 function checkForNewVersion() {
   fetch('version.txt?t=' + Date.now(), { cache: 'no-store' })
     .then(function (r) { return r.ok ? r.text() : null; })
@@ -347,6 +347,69 @@ function inferOffDays(year, month, markByDay) {
   return out;
 }
 
+// ---- 실적(확정) / 계획(변경 가능) ----
+// 실적 시트: 이미 지난 달이라 최종 확정 → 저장된 데이터(직접 등록한 휴무 포함)가 다르면 실적대로 고친다.
+// 계획 시트: 바뀔 수 있음 → 이전에 가져온 계획만 교체하고, 그 달이 이미 실적으로 확정됐으면 건드리지 않는다.
+const SHEET_LEAVE_TYPES = ["휴무", "연차", "반차", "대체휴무(연차)", "대체휴무(반차)", "경조휴무", "휴일근무", "무급"];
+function monthBounds(year, month) {
+  return { first: toKey(new Date(year, month - 1, 1)), last: toKey(new Date(year, month, 0)) };
+}
+// 한 사람의 한 달 휴무 표시(일 → 종류). 비교용.
+function leaveDayMap(memberId, schedules, year, month) {
+  const { first, last } = monthBounds(year, month);
+  const map = {};
+  schedules.forEach((sc) => {
+    if (sc.memberId !== memberId || !SHEET_LEAVE_TYPES.includes(sc.type)) return;
+    const a = sc.startDate || sc.date;
+    const b = sc.endDate || a;
+    if (!a || b < first || a > last) return;
+    let cur = parseKey(a < first ? first : a);
+    const end = parseKey(b > last ? last : b);
+    let guard = 0;
+    while (cur <= end && guard < 40) {
+      map[cur.getDate()] = sc.type;
+      cur = addDays(cur, 1);
+      guard++;
+    }
+  });
+  return map;
+}
+function rangesDayMap(ranges) {
+  const map = {};
+  (ranges || []).forEach((r) => {
+    let cur = parseKey(r.startDate);
+    const end = parseKey(r.endDate);
+    let guard = 0;
+    while (cur <= end && guard < 40) {
+      map[cur.getDate()] = r.type;
+      cur = addDays(cur, 1);
+      guard++;
+    }
+  });
+  return map;
+}
+// 두 일별 표시의 다른 날짜 목록
+function diffDays(a, b) {
+  const days = new Set([...Object.keys(a), ...Object.keys(b)].map(Number));
+  return [...days].filter((d) => a[d] !== b[d]).sort((x, y) => x - y);
+}
+// 한 사람의 한 달 휴무를 지운다(기간이 달을 넘어가면 달 밖 부분은 남긴다)
+function removeMonthLeaves(schedules, memberId, year, month) {
+  const { first, last } = monthBounds(year, month);
+  const out = [];
+  schedules.forEach((sc) => {
+    const a = sc.startDate || sc.date;
+    const b = sc.endDate || a;
+    if (sc.memberId !== memberId || !SHEET_LEAVE_TYPES.includes(sc.type) || !a || b < first || a > last) {
+      out.push(sc);
+      return;
+    }
+    if (a < first) out.push({ ...sc, id: genId("sch"), startDate: a, endDate: toKey(addDays(parseKey(first), -1)) });
+    if (b > last) out.push({ ...sc, id: genId("sch"), startDate: toKey(addDays(parseKey(last), 1)), endDate: b });
+  });
+  return out;
+}
+
 // 병합 셀(예: B열 세부구분 '지원'이 두 사람에 걸쳐 병합)의 값을 아래 칸까지 채운다. cols: 채울 열 번호들
 function fillMergedCells(ws, aoa, cols) {
   const ref = ws && ws["!ref"] ? XLSX.utils.decode_range(ws["!ref"]) : null;
@@ -397,6 +460,7 @@ function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
     if (workbook.Workbook && (workbook.Workbook.Sheets || []).some((x) => x.name === sheetName && x.Hidden)) return; // 숨긴 시트 제외
     const m = sheetName.match(/(\d{4})\s*년\s*(\d{1,2})\s*월/);
     if (!m) return;
+    const kind = sheetName.includes("실적") ? "실적" : "계획";
     const year = Number(m[1]);
     const month = Number(m[2]);
 
@@ -404,9 +468,14 @@ function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
     if (!ws) return;
     const aoa = fillMergedCells(ws, XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null }), [0, 1]);
     // 날짜(1~31) 행 찾기: 보통 5행이지만 시트 범위가 2행부터 잡힌 파일(이 앱에서 내려받은 파일 등)도 있어 내용으로 찾는다
+    // 날짜 칸이 숫자가 아니라 글자("2")로 저장된 파일도 있어 둘 다 받는다
+    const dayNum = (v) => {
+      const n = typeof v === "number" ? v : typeof v === "string" && /^\s*\d{1,2}\s*$/.test(v) ? Number(v) : NaN;
+      return Number.isInteger(n) && n >= 1 && n <= 31 ? n : null;
+    };
     let dayRowIdx = -1;
     for (let r = 0; r < Math.min(aoa.length, 12); r++) {
-      const nums = (aoa[r] || []).filter((v) => typeof v === "number" && v >= 1 && v <= 31);
+      const nums = (aoa[r] || []).map(dayNum).filter((v) => v !== null);
       if (nums.length >= 28 && nums[0] === 1) {
         dayRowIdx = r;
         break;
@@ -416,7 +485,8 @@ function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
     const dayRow = aoa[dayRowIdx] || [];
     const dayCols = [];
     dayRow.forEach((v, idx) => {
-      if (typeof v === "number" && v >= 1 && v <= 31) dayCols.push({ col: idx, day: v });
+      const d = dayNum(v);
+      if (d !== null) dayCols.push({ col: idx, day: d });
     });
     if (dayCols.length === 0) return;
 
@@ -524,6 +594,7 @@ function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
         dept: deptName,
         offDays: inferred,
         isNew: !existing,
+        kind,
         filled: rowFilled, // 행이 비어 있으면(다른 점 파일에 같이 들어 있는 빈 행 등) 기존 일정을 건드리지 않는다
         ranges: ranges.map((r) => ({
           type: r.type,
@@ -537,6 +608,7 @@ function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
 
     results.push({
       batchKey: `excel-${year}-${pad(month)}-${deptName}`,
+      kind,
       year,
       month,
       sheetName,
@@ -2763,8 +2835,29 @@ function ChangePasswordModal({ open, onClose }) {
   );
 }
 
-function ExcelImportSection({ preview }) {
+function ExcelImportSection({ preview, members = [], schedules = [] }) {
   if (!preview || preview.length === 0) return null;
+  const idOf = (name) => (members.find((m) => m.name === name) || {}).id;
+  // 사람별 상태 문구: 실적은 저장된 것과 다른 날짜, 계획은 실적 확정 여부
+  const personNote = (sheet, p) => {
+    if (p.filled === false) return <span style={{ color: "#9CA3AF" }}>빈 칸(기존 일정 유지)</span>;
+    const id = idOf(p.name);
+    if (p.kind === "실적") {
+      const diff = id ? diffDays(leaveDayMap(id, schedules, sheet.year, sheet.month), rangesDayMap(p.ranges)) : null;
+      if (diff && diff.length === 0) return <span style={{ color: "#6B7280" }}>{p.ranges.length}건 · 저장된 것과 같음</span>;
+      return (
+        <span>
+          {p.ranges.length}건 ·{" "}
+          <span style={{ color: "#B45309", fontWeight: 600 }}>
+            {diff ? `실적대로 수정 ${diff.length}일 (${diff.slice(0, 8).join("·")}일${diff.length > 8 ? " 등" : ""})` : "새로 등록"}
+          </span>
+        </span>
+      );
+    }
+    const locked = id && schedules.some((sc) => sc.memberId === id && sc.importBatch === sheet.batchKey && sc.importKind === "실적");
+    if (locked) return <span style={{ color: "#9CA3AF" }}>이미 실적으로 확정된 달 → 계획 반영 안 함</span>;
+    return `${p.ranges.length}건`;
+  };
   const totalEntries = preview.reduce((acc, s) => acc + s.people.reduce((a2, p) => a2 + p.ranges.length, 0), 0);
   const allNewNames = [...new Set(preview.flatMap((s) => s.people.filter((p) => p.isNew).map((p) => `${p.name}(${s.deptName}${p.offDays && p.offDays.length ? " · " + offDaysLabel(p.offDays) : ""})`)))];
   const allUnrecognized = preview.flatMap((s) => s.unrecognized);
@@ -2773,12 +2866,16 @@ function ExcelImportSection({ preview }) {
       {preview.map((sheet) => (
         <div key={sheet.batchKey} className="border rounded p-3" style={{ borderColor: "#EEF0F3" }}>
           <p className="font-bold mb-2">
-            {sheet.year}년 {sheet.month}월 · {sheet.deptName} <span style={{ color: "#9CA3AF", fontWeight: 400 }}>({sheet.sheetName})</span>
+            {sheet.year}년 {sheet.month}월 · {sheet.deptName}{" "}
+            <span className="px-1.5 py-0.5 rounded text-white" style={{ backgroundColor: sheet.kind === "실적" ? "#B45309" : "#6B7280", fontWeight: 600 }}>
+              {sheet.kind === "실적" ? "실적(확정)" : "계획"}
+            </span>{" "}
+            <span style={{ color: "#9CA3AF", fontWeight: 400 }}>({sheet.sheetName})</span>
           </p>
           {sheet.people.map((p) => (
             <p key={p.name} className="mb-1">
               <span className="font-semibold">{p.name}</span>
-              {p.title ? ` (${p.title})` : ""} — {p.filled === false ? <span style={{ color: "#9CA3AF" }}>빈 칸(기존 일정 유지)</span> : `${p.ranges.length}건`}
+              {p.title ? ` (${p.title})` : ""} — {personNote(sheet, p)}
             </p>
           ))}
         </div>
@@ -2803,7 +2900,7 @@ function ExcelImportSection({ preview }) {
       )}
 
       <p style={{ color: "#6B7280" }}>
-        총 {totalEntries}건의 일정이 등록됩니다. 같은 연도·월·부서로 이미 가져온 적이 있다면 그때 가져온 항목은 이번 내용으로 교체돼요. 직접 등록한 개인 일정에는 영향을 주지 않아요.
+        총 {totalEntries}건의 일정이 등록됩니다. <b>실적(확정)</b>은 그 달 휴무를 실적 시트 그대로 맞춰요(직접 등록한 휴무도 다르면 고쳐요). <b>계획</b>은 예전에 가져온 계획만 교체하고 직접 등록한 일정은 그대로 둬요. 외부/내부 일정은 건드리지 않아요.
       </p>
     </div>
   );
@@ -2861,7 +2958,7 @@ function LeaveImportSection({ preview, members, pendingNames = [] }) {
 }
 
 // 엑셀 업로드 확인(한 번에): 여러 파일·휴무 계획·연차를 한 창에서 확인하고 한 번에 반영
-function UploadReviewModal({ upload, busy, members, onCancel, onConfirm }) {
+function UploadReviewModal({ upload, busy, members, schedules, onCancel, onConfirm }) {
   if (!upload) return null;
   const pendingNames = (upload.schedule || []).flatMap((sh) => sh.people.filter((p) => p.isNew).map((p) => p.name));
   return (
@@ -2880,7 +2977,7 @@ function UploadReviewModal({ upload, busy, members, onCancel, onConfirm }) {
         {upload.schedule && upload.schedule.length > 0 && (
           <div className="mb-4">
             <p className="text-sm font-bold mb-2" style={{ color: "#111827" }}>휴무 계획 → 일정</p>
-            <ExcelImportSection preview={upload.schedule} />
+            <ExcelImportSection preview={upload.schedule} members={members} schedules={schedules} />
           </div>
         )}
         {upload.leave && upload.leave.length > 0 && (
@@ -3763,12 +3860,14 @@ function App() {
               scheduleByKey.set(r.batchKey, { ...r, people: [...r.people], unrecognized: [...r.unrecognized] });
               return;
             }
-            // 같은 연·월·부서가 여러 파일에 있으면 사람별로 합친다(내용이 있는 행 우선, 둘 다 있으면 나중 파일)
+            // 같은 연·월·부서가 여러 파일에 있으면 사람별로 합친다: 실적(내용 있음) > 계획(내용 있음) > 빈 행, 같으면 나중 파일
+            const rank = (p) => (p.filled === false ? 0 : p.kind === "실적" ? 2 : 1);
             r.people.forEach((p) => {
               const i = prev.people.findIndex((x) => x.name === p.name);
               if (i < 0) prev.people.push(p);
-              else if (p.filled || !prev.people[i].filled) prev.people[i] = p;
+              else if (rank(p) >= rank(prev.people[i])) prev.people[i] = p;
             });
+            if (r.kind === "실적") prev.kind = "실적";
             prev.unrecognized.push(...r.unrecognized);
             prev.sheetName = prev.sheetName === r.sheetName ? prev.sheetName : `${prev.sheetName} 외`;
           });
@@ -3868,19 +3967,28 @@ function App() {
     nextMembers.forEach((mm) => {
       nameToId[mm.name] = mm.id;
     });
-    // 같은 배치(연·월·부서)로 예전에 가져온 일정 중, 이번에 내용이 있는 사람 것만 교체한다.
     // 빈 행(다른 점 파일에 같이 들어 있는 빈 칸 등)인 사람의 기존 일정은 그대로 둔다.
-    const replace = new Set();
-    preview.forEach((sh) =>
-      sh.people.forEach((p) => {
-        if (p.filled !== false && nameToId[p.name]) replace.add(sh.batchKey + "|" + nameToId[p.name]);
-      })
-    );
-    const nextSchedules = baseSchedules.filter((sc) => !(sc.importBatch && replace.has(sc.importBatch + "|" + sc.memberId)));
+    // 실적: 그 사람의 그 달 휴무를 전부(직접 등록한 것 포함) 지우고 실적대로 다시 넣는다 → 최종 확정.
+    // 계획: 같은 배치로 예전에 가져온 계획만 교체. 그 달이 이미 실적으로 확정된 사람은 건너뛴다.
+    let nextSchedules = [...baseSchedules];
+    const writes = [];
     preview.forEach((sheet) => {
       sheet.people.forEach((person) => {
         const memberId = nameToId[person.name];
-        if (!memberId) return;
+        if (!memberId || person.filled === false) return;
+        if (person.kind === "실적") {
+          nextSchedules = removeMonthLeaves(nextSchedules, memberId, sheet.year, sheet.month);
+          writes.push({ sheet, person, memberId });
+          return;
+        }
+        const locked = nextSchedules.some((sc) => sc.memberId === memberId && sc.importBatch === sheet.batchKey && sc.importKind === "실적");
+        if (locked) return;
+        nextSchedules = nextSchedules.filter((sc) => !(sc.memberId === memberId && sc.importBatch === sheet.batchKey));
+        writes.push({ sheet, person, memberId });
+      });
+    });
+    writes.forEach(({ sheet, person, memberId }) => {
+      {
         person.ranges.forEach((r) => {
           nextSchedules.push({
             id: genId("sch"),
@@ -3892,9 +4000,10 @@ function App() {
             isHolidayWork: r.isHolidayWork,
             ...(r.holidayWorkUnit ? { holidayWorkUnit: r.holidayWorkUnit } : {}),
             importBatch: sheet.batchKey,
+            importKind: person.kind || "계획",
           });
         });
-      });
+      }
     });
     return { members: nextMembers, schedules: nextSchedules };
   };
@@ -4251,7 +4360,7 @@ function App() {
 
       <ChangePasswordModal open={changePasswordOpen} onClose={() => setChangePasswordOpen(false)} />
 
-      <UploadReviewModal upload={uploadPreview} busy={excelBusy} members={members} onCancel={() => setUploadPreview(null)} onConfirm={applyUpload} />
+      <UploadReviewModal upload={uploadPreview} busy={excelBusy} members={members} schedules={schedules} onCancel={() => setUploadPreview(null)} onConfirm={applyUpload} />
       {dragActive && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-6 pointer-events-none" style={{ backgroundColor: "rgba(15,118,110,0.12)" }}>
           <div className="rounded-2xl border-4 border-dashed bg-white px-10 py-8 text-center shadow-xl" style={{ borderColor: ACCENT }}>
