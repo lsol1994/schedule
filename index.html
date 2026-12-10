@@ -23,7 +23,7 @@
 <script>
 // ─── 앱 버전 / 새 버전 감지 ───
 // 배포마다 이 값과 저장소 루트의 version.txt를 같은 값으로 올려야 함 (한쪽만 바꾸면 새 버전 감지가 안 됨)
-const APP_BUILD = '26_12_10_06';
+const APP_BUILD = '26_12_10_07';
 function checkForNewVersion() {
   fetch('version.txt?t=' + Date.now(), { cache: 'no-store' })
     .then(function (r) { return r.ok ? r.text() : null; })
@@ -249,6 +249,91 @@ const KOREA_HOLIDAYS_2026 = [
   { startDate: "2026-10-09", endDate: "2026-10-09", name: "한글날" },
   { startDate: "2026-12-25", endDate: "2026-12-25", name: "크리스마스" },
 ];
+
+// ---- 공휴일 자동 업데이트: 공공데이터포털 한국천문연구원 특일정보(getRestDeInfo) ----
+// 인증키는 본사·현장 공통 설정(team_schedule_settings_v1)에 저장. 하루 한 번(브라우저별) 올해·내년을 확인해 빠진 공휴일만 추가한다.
+const SETTINGS_KEY = "team_schedule_settings_v1";
+const HOLIDAY_SYNC_STAMP = "team_schedule_holiday_sync_v1";
+const HOLIDAY_API = "https://apis.data.go.kr/B090041/openapi/service/SpcdeInfoService/getRestDeInfo";
+function holidayKeyParam(key) {
+  const k = String(key || "").trim();
+  return /%[0-9A-Fa-f]{2}/.test(k) ? k : encodeURIComponent(k); // 인코딩 키·디코딩 키 둘 다 받는다
+}
+async function fetchHolidayMonth(key, year, month) {
+  const url = `${HOLIDAY_API}?solYear=${year}&solMonth=${pad(month)}&numOfRows=50&_type=json&ServiceKey=${holidayKeyParam(key)}`;
+  const res = await fetch(url);
+  const text = await res.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (e) {
+    const m = text.match(/<returnAuthMsg>([^<]*)<|<resultMsg>([^<]*)</);
+    throw new Error(m ? m[1] || m[2] : "응답을 읽지 못했어요");
+  }
+  if (data.OpenAPI_ServiceResponse) {
+    const h = data.OpenAPI_ServiceResponse.cmmMsgHeader || {};
+    throw new Error(h.returnAuthMsg || h.errMsg || "인증키 오류");
+  }
+  const head = (data.response && data.response.header) || {};
+  if (head.resultCode && head.resultCode !== "00") throw new Error(head.resultMsg || "조회 실패");
+  const items = data.response && data.response.body && data.response.body.items;
+  const list = !items || items === "" ? [] : Array.isArray(items.item) ? items.item : items.item ? [items.item] : [];
+  return list
+    .filter((it) => it.isHoliday === "Y" || it.isHoliday === undefined)
+    .map((it) => {
+      const d = String(it.locdate);
+      return { date: `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`, name: String(it.dateName || "공휴일").trim() };
+    });
+}
+async function fetchHolidayYear(key, year) {
+  const months = await Promise.all(Array.from({ length: 12 }, (_, i) => fetchHolidayMonth(key, year, i + 1)));
+  const byDate = {};
+  months.flat().forEach(({ date, name }) => {
+    byDate[date] = byDate[date] && !byDate[date].split("·").includes(name) ? `${byDate[date]}·${name}` : byDate[date] || name;
+  });
+  return byDate;
+}
+// 기존 공휴일 목록에 자동 결과를 합친다. 직접 넣은 공휴일(auto 아님)은 건드리지 않는다.
+function mergeAutoHolidays(holidays, fetchedByYear, dismissed) {
+  const covered = (date, list) =>
+    list.some((h) => {
+      const a = h.startDate || h.date;
+      const b = h.endDate || a;
+      return a && date >= a && date <= b;
+    });
+  let next = [...holidays];
+  let added = 0;
+  let removed = 0;
+  let renamed = 0;
+  Object.keys(fetchedByYear).forEach((y) => {
+    const api = fetchedByYear[y];
+    // 취소된 자동 공휴일 제거, 이름 바뀐 것 갱신
+    next = next.filter((h) => {
+      if (!h.auto || !(h.startDate || "").startsWith(y)) return true;
+      if (api[h.startDate]) return true;
+      removed++;
+      return false;
+    });
+    next = next.map((h) => {
+      if (h.auto && api[h.startDate] && api[h.startDate] !== h.name) {
+        renamed++;
+        return { ...h, name: api[h.startDate] };
+      }
+      return h;
+    });
+    Object.keys(api)
+      .sort()
+      .forEach((date) => {
+        if ((dismissed || []).includes(date) || covered(date, next)) return;
+        next.push({ id: "hol_auto_" + date.replace(/-/g, ""), startDate: date, endDate: date, name: api[date], auto: true });
+        added++;
+      });
+  });
+  // 같은 id 중복 정리(여러 사람이 동시에 열었을 때)
+  const seen = new Set();
+  next = next.filter((h) => (seen.has(h.id) ? false : (seen.add(h.id), true)));
+  return { holidays: next, added, removed, renamed, changed: added + removed + renamed > 0 };
+}
 
 function seedData() {
   const today = new Date();
@@ -1973,8 +2058,11 @@ function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYea
   );
 }
 
-function HolidayManager({ holidays, onAdd, onDelete }) {
+function HolidayManager({ holidays, onAdd, onDelete, settings = {}, sync = {}, onSaveKey, onSyncNow }) {
   const [open, setOpen] = useState(true);
+  const [keyInput, setKeyInput] = useState("");
+  const [editingKey, setEditingKey] = useState(false);
+  const hasKey = !!(settings && settings.holidayApiKey);
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [name, setName] = useState("");
@@ -2008,6 +2096,7 @@ function HolidayManager({ holidays, onAdd, onDelete }) {
                   <span>
                     <span style={{ fontFamily: FONT_MONO, color: "#9CA3AF" }}>{s === e ? s : `${s} ~ ${e}`}</span>{" "}
                     <span style={{ color: "#DC2626", fontWeight: 600 }}>{h.name}</span>
+                    {h.auto ? <span className="ml-1 px-1 rounded" style={{ backgroundColor: "#F0FDFA", color: "#0F766E", fontSize: 10 }}>자동</span> : null}
                   </span>
                   <button onClick={() => onDelete(h.id)} className="p-1.5 -m-1.5"><Trash2 size={12} color="#9CA3AF" /></button>
                 </div>
@@ -2024,6 +2113,54 @@ function HolidayManager({ holidays, onAdd, onDelete }) {
               <input placeholder="공휴일명" value={name} onChange={(e) => setName(e.target.value)} className="flex-1 text-xs border rounded px-2 py-1.5 min-w-0" style={{ borderColor: "#E5E7EB" }} />
               <button onClick={submit} className="text-xs font-semibold px-2 py-1.5 rounded text-white whitespace-nowrap" style={{ backgroundColor: ACCENT }}>추가</button>
             </div>
+          </div>
+          <div className="mt-3 pt-2 border-t text-xs space-y-1.5" style={{ borderColor: "#F3F4F6", color: "#4B5563" }}>
+            <p className="font-semibold" style={{ color: "#111827" }}>
+              자동 업데이트 <span style={{ color: "#9CA3AF", fontWeight: 400 }}>· 공공데이터포털 특일정보(한국천문연구원)</span>
+            </p>
+            {hasKey && !editingKey ? (
+              <>
+                <p>
+                  인증키 등록됨 <span style={{ fontFamily: FONT_MONO, color: "#9CA3AF" }}>····{String(settings.holidayApiKey).slice(-4)}</span> · 올해·내년 공휴일을 하루 한 번 확인해서 빠진 날만 추가해요.
+                </p>
+                {settings.holidayLastSync && (
+                  <p style={{ color: "#6B7280" }}>
+                    마지막 확인 {settings.holidayLastSync}
+                    {settings.holidayLastResult ? ` · ${settings.holidayLastResult}` : ""}
+                  </p>
+                )}
+                {sync.msg && <p style={{ color: sync.error ? "#DC2626" : "#0F766E" }}>{sync.msg}</p>}
+                <div className="flex gap-1.5">
+                  <button onClick={onSyncNow} disabled={sync.busy} className="text-xs font-semibold px-2 py-1.5 rounded border disabled:opacity-50" style={{ borderColor: ACCENT, color: ACCENT }}>
+                    {sync.busy ? "확인 중..." : "지금 확인"}
+                  </button>
+                  <button onClick={() => setEditingKey(true)} className="text-xs px-2 py-1.5 rounded border" style={{ borderColor: "#E5E7EB", color: "#6B7280" }}>
+                    인증키 변경
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p style={{ color: "#6B7280" }}>공공데이터포털에서 '한국천문연구원_특일 정보' 활용신청 후 받은 일반 인증키를 붙여 넣어 주세요(인코딩·디코딩 키 모두 가능).</p>
+                <div className="flex items-center gap-1.5">
+                  <input type="password" autoComplete="off" placeholder="인증키" value={keyInput} onChange={(e) => setKeyInput(e.target.value)} className="flex-1 min-w-0 text-xs border rounded px-2 py-1.5" style={{ borderColor: "#E5E7EB", fontFamily: FONT_MONO }} />
+                  <button
+                    onClick={() => {
+                      if (!keyInput.trim()) return;
+                      onSaveKey(keyInput.trim());
+                      setKeyInput("");
+                      setEditingKey(false);
+                    }}
+                    className="text-xs font-semibold px-2 py-1.5 rounded text-white whitespace-nowrap"
+                    style={{ backgroundColor: ACCENT }}
+                  >
+                    저장 후 확인
+                  </button>
+                  {editingKey && <button onClick={() => setEditingKey(false)} style={{ color: "#9CA3AF" }}>취소</button>}
+                </div>
+                {sync.msg && <p style={{ color: sync.error ? "#DC2626" : "#0F766E" }}>{sync.msg}</p>}
+              </>
+            )}
           </div>
         </>
       )}
@@ -3286,6 +3423,9 @@ function App() {
   const [schedules, setSchedules] = useState([]);
   const [companyEvents, setCompanyEvents] = useState([]);
   const [holidays, setHolidays] = useState([]);
+  const [holidaysLoaded, setHolidaysLoaded] = useState(false); // 공휴일 목록을 실제로 받아왔는지(자동 업데이트가 빈 목록으로 덮어쓰지 않게)
+  const [settings, setSettings] = useState({}); // 본사·현장 공통 설정(공휴일 인증키 등)
+  const [holidaySync, setHolidaySync] = useState({ busy: false, msg: "", error: false });
   const [recurringEvents, setRecurringEvents] = useState([]);
   const [currentDate, setCurrentDate] = useState(new Date());
   const [view, setView] = useState("month");
@@ -3331,12 +3471,14 @@ function App() {
     setCompanyEvents([]);
     setRecurringEvents([]);
     if (!isHq) setHolidays([]);
+    setHolidaysLoaded(false);
     const dataRef = db.ref(STORAGE_KEY);
     // 현장: 공휴일은 본사 경로 것을 같이 쓴다
     const holRef = isHq ? null : db.ref(HQ_STORAGE_KEY + "/holidays");
     const handleHolidays = (snap) => {
       const v = snap.val();
       setHolidays(Array.isArray(v) ? v.filter(Boolean) : v ? Object.values(v) : []);
+      setHolidaysLoaded(true);
     };
     if (holRef) holRef.on("value", handleHolidays, () => setSaveError(true));
     const handleValue = (snapshot) => {
@@ -3345,7 +3487,10 @@ function App() {
         setMembers(data.members || []);
         setSchedules(data.schedules || []);
         setCompanyEvents(data.companyEvents || []);
-        if (isHq) setHolidays(data.holidays || []);
+        if (isHq) {
+          setHolidays(data.holidays || []);
+          setHolidaysLoaded(true);
+        }
         setRecurringEvents(data.recurringEvents || []);
         setNeedsSeedConfirm(false);
       } else if (!isHq) {
@@ -3376,6 +3521,67 @@ function App() {
     };
     // eslint-disable-next-line
   }, [user, siteId]);
+
+  // 공통 설정 구독
+  useEffect(() => {
+    if (!user) return;
+    const ref = db.ref(SETTINGS_KEY);
+    const h = (snap) => setSettings(snap.val() || {});
+    ref.on("value", h, () => {});
+    return () => ref.off("value", h);
+  }, [user]);
+
+  // 공휴일 자동 업데이트: 올해·내년을 확인해서 빠진 공휴일만 추가(직접 넣은 건 유지, 자동으로 들어온 걸 지우면 다시 안 넣음)
+  const holidaysRef = useRef(holidays);
+  holidaysRef.current = holidays;
+  const runHolidaySync = async (force, keyOverride) => {
+    const key = keyOverride || settings.holidayApiKey;
+    if (!key || !holidaysLoaded || holidaySync.busy) return;
+    const today = toKey(new Date());
+    const stamp = `${today}|${String(key).slice(-6)}`;
+    if (!force) {
+      try {
+        if (window.localStorage.getItem(HOLIDAY_SYNC_STAMP) === stamp) return;
+      } catch (e) {
+        /* 기록 못 하면 그냥 확인 */
+      }
+    }
+    setHolidaySync({ busy: true, msg: "", error: false });
+    try {
+      const y = new Date().getFullYear();
+      const fetched = {};
+      for (const yr of [y, y + 1]) fetched[String(yr)] = await fetchHolidayYear(key, yr);
+      const r = mergeAutoHolidays(holidaysRef.current, fetched, settings.holidayDismissed || []);
+      if (r.changed) {
+        setHolidays(r.holidays);
+        pushToFirebase({ holidays: r.holidays });
+      }
+      const parts = [];
+      if (r.added) parts.push(`추가 ${r.added}`);
+      if (r.renamed) parts.push(`이름 변경 ${r.renamed}`);
+      if (r.removed) parts.push(`취소 반영 ${r.removed}`);
+      const result = parts.length ? parts.join(", ") : "변경 없음";
+      db.ref(SETTINGS_KEY).update({ holidayLastSync: `${today} ${new Date().toTimeString().slice(0, 5)}`, holidayLastResult: `${y}~${y + 1}년 ${result}` }).catch(() => {});
+      try {
+        window.localStorage.setItem(HOLIDAY_SYNC_STAMP, stamp);
+      } catch (e) {
+        /* 무시 */
+      }
+      setHolidaySync({ busy: false, msg: force ? `확인 완료 · ${result}` : "", error: false });
+    } catch (err) {
+      setHolidaySync({ busy: false, msg: `공휴일 확인 실패: ${err && err.message ? err.message : err}. 인증키가 맞는지, 활용신청이 승인됐는지 확인해 주세요(신청 직후엔 1~2시간 걸릴 수 있어요).`, error: true });
+    }
+  };
+  useEffect(() => {
+    if (loaded && holidaysLoaded && settings.holidayApiKey) runHolidaySync(false);
+    // eslint-disable-next-line
+  }, [loaded, holidaysLoaded, settings.holidayApiKey, siteId]);
+  const saveHolidayKey = (key) => {
+    db.ref(SETTINGS_KEY)
+      .update({ holidayApiKey: key })
+      .then(() => runHolidaySync(true, key))
+      .catch(() => setHolidaySync({ busy: false, msg: "인증키 저장 실패: Firebase 규칙에서 team_schedule_settings_v1 경로 쓰기를 허용해야 해요.", error: true }));
+  };
 
   const switchSite = (id) => {
     if (id === siteId) return;
@@ -3649,6 +3855,7 @@ function App() {
   const pushToFirebase = (overrides) => {
     if (!loaded) return; // 사이트 전환 중(아직 안 불러옴)에는 저장하지 않는다
     const isHq = site.id === "hq";
+    if (overrides.holidays && !holidaysLoaded) return; // 공휴일을 아직 못 받았으면 공휴일 저장 안 함
     if (!isHq && overrides.holidays) {
       // 현장에서 고친 공휴일은 공통(본사 경로)에 저장
       db.ref(HQ_STORAGE_KEY + "/holidays")
@@ -3703,6 +3910,12 @@ function App() {
     pushToFirebase({ holidays: newHolidays });
   };
   const deleteHoliday = (id) => {
+    const target = holidays.find((h) => h.id === id);
+    if (target && target.auto) {
+      // 자동으로 들어온 공휴일을 지우면 다음 확인 때 다시 넣지 않도록 기억
+      const dismissed = [...new Set([...(settings.holidayDismissed || []), target.startDate])];
+      db.ref(SETTINGS_KEY).update({ holidayDismissed: dismissed }).catch(() => {});
+    }
     const newHolidays = holidays.filter((h) => h.id !== id);
     setHolidays(newHolidays);
     pushToFirebase({ holidays: newHolidays });
@@ -4320,7 +4533,7 @@ function App() {
           </div>
           <div className="lg:col-span-1 space-y-4">
             <MemberManager members={members} onAdd={addMember} onUpdate={updateMember} onDelete={deleteMember} leaveInfo={leaveInfo} leaveYear={leaveYear} compInfo={compInfo} />
-            <HolidayManager holidays={holidays} onAdd={addHoliday} onDelete={deleteHoliday} />
+            <HolidayManager holidays={holidays} onAdd={addHoliday} onDelete={deleteHoliday} settings={settings} sync={holidaySync} onSaveKey={saveHolidayKey} onSyncNow={() => runHolidaySync(true)} />
             <RecurringEventManager recurringEvents={recurringEvents} onAdd={addRecurringEvent} onUpdate={updateRecurringEvent} onDelete={deleteRecurringEvent} />
           </div>
         </div>
