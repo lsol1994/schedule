@@ -23,7 +23,7 @@
 <script>
 // ─── 앱 버전 / 새 버전 감지 ───
 // 배포마다 이 값과 저장소 루트의 version.txt를 같은 값으로 올려야 함 (한쪽만 바꾸면 새 버전 감지가 안 됨)
-const APP_BUILD = '26_12_10_04';
+const APP_BUILD = '26_12_10_05';
 function checkForNewVersion() {
   fetch('version.txt?t=' + Date.now(), { cache: 'no-store' })
     .then(function (r) { return r.ok ? r.text() : null; })
@@ -319,8 +319,10 @@ function offDaysLabel(offDays) {
   return offDays.length ? offDays.map((d) => WEEKDAYS[d]).join("·") + " 고정휴무" : "";
 }
 // 쉬는 날인가: 고정 휴무 요일이 있으면 그 요일만, 없으면 주말·공휴일
+// 현장은 고정 휴일이 없다(주말·공휴일도 근무일, 휴무는 전부 대체휴일로 따로 표시).
 function isRestDay(key, holidayMap, offDays) {
   if (offDays && offDays.length) return offDays.includes(parseKey(key).getDay());
+  if (ACTIVE_SITE.id === "field") return false;
   return isNonWorkingDay(key, holidayMap);
 }
 // 엑셀 한 달 행에서 고정 휴무 요일 추정: 그 달의 해당 요일이 전부 ●인 요일.
@@ -345,17 +347,62 @@ function inferOffDays(year, month, markByDay) {
   return out;
 }
 
+// 병합 셀(예: B열 세부구분 '지원'이 두 사람에 걸쳐 병합)의 값을 아래 칸까지 채운다. cols: 채울 열 번호들
+function fillMergedCells(ws, aoa, cols) {
+  const ref = ws && ws["!ref"] ? XLSX.utils.decode_range(ws["!ref"]) : null;
+  if (!ref) return aoa;
+  (ws["!merges"] || []).forEach((mg) => {
+    if (!cols.includes(mg.s.c)) return;
+    const top = (aoa[mg.s.r - ref.s.r] || [])[mg.s.c - ref.s.c];
+    if (top === null || top === undefined || String(top).trim() === "") return;
+    for (let r = mg.s.r + 1; r <= mg.e.r; r++) {
+      const row = aoa[r - ref.s.r];
+      if (row && (row[mg.s.c - ref.s.c] === null || row[mg.s.c - ref.s.c] === undefined)) row[mg.s.c - ref.s.c] = top;
+    }
+  });
+  return aoa;
+}
+
+// 엑셀 읽기. 한셀(HCell)로 저장한 파일은 태그 접두어(x:)·속성 공백(PartName = "…")·한셀 전용 태그(hs:)
+// 때문에 시트 내용을 못 읽는다 → 그런 경우에만 XML을 표준 형태로 고친 뒤 다시 읽는다.
+function readWorkbookSafe(arrayBuffer) {
+  const wb = XLSX.read(arrayBuffer, { type: "array" });
+  if (wb.SheetNames.length === 0 || wb.SheetNames.every((n) => wb.Sheets[n])) return wb;
+  const cfb = XLSX.CFB.read(new Uint8Array(arrayBuffer), { type: "array" });
+  const dec = new TextDecoder("utf-8");
+  const enc = new TextEncoder();
+  cfb.FileIndex.forEach((fi, i) => {
+    if (!/\.(xml|rels)$/i.test(cfb.FullPaths[i] || "") || !fi.content) return;
+    const t0 = dec.decode(fi.content instanceof Uint8Array ? fi.content : new Uint8Array(fi.content));
+    const t = t0
+      .replace(/<(\/?)x:/g, "<$1")
+      .replace(/xmlns:x="/g, 'xmlns="')
+      .replace(/(\s[\w:]+)\s*=\s*"/g, '$1="')
+      .replace(/<hs:[^>]*\/>/g, "")
+      .replace(/<hs:(\w+)[^>]*>[\s\S]*?<\/hs:\1>/g, "");
+    if (t === t0) return;
+    fi.content = enc.encode(t);
+    fi.size = fi.content.length;
+  });
+  const fixed = XLSX.CFB.write(cfb, { fileType: "zip", type: "array" });
+  return XLSX.read(fixed, { type: "array" });
+}
+
 function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
   const results = [];
   workbook.SheetNames.forEach((sheetName) => {
-    if (!sheetName.includes("계획")) return;
+    // 본사는 '계획' 시트만, 현장은 '실적' 시트도 읽는다(현장은 지난달 실적도 엑셀로만 관리)
+    const isField = ACTIVE_SITE.id === "field";
+    if (!sheetName.includes("계획") && !(isField && sheetName.includes("실적"))) return;
+    if (workbook.Workbook && (workbook.Workbook.Sheets || []).some((x) => x.name === sheetName && x.Hidden)) return; // 숨긴 시트 제외
     const m = sheetName.match(/(\d{4})\s*년\s*(\d{1,2})\s*월/);
     if (!m) return;
     const year = Number(m[1]);
     const month = Number(m[2]);
 
     const ws = workbook.Sheets[sheetName];
-    const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
+    if (!ws) return;
+    const aoa = fillMergedCells(ws, XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null }), [0, 1]);
     // 날짜(1~31) 행 찾기: 보통 5행이지만 시트 범위가 2행부터 잡힌 파일(이 앱에서 내려받은 파일 등)도 있어 내용으로 찾는다
     let dayRowIdx = -1;
     for (let r = 0; r < Math.min(aoa.length, 12); r++) {
@@ -413,7 +460,7 @@ function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
       const markByDay = {};
       info.marks.forEach(({ day, mark }) => (markByDay[day] = mark));
       // 고정 휴무 요일: 기존 팀원이 설정해 둔 값이 있으면 그대로, 없으면 엑셀에서 추정
-      const inferred = inferOffDays(year, month, markByDay);
+      const inferred = isField ? [] : inferOffDays(year, month, markByDay); // 현장은 고정 휴무 요일이 없다
       const offDays = existing && Array.isArray(existing.offDays) ? memberOffDays(existing) : inferred;
       const fixedOff = offDays.length > 0;
       const restDay = (dateObj) => isRestDay(toKey(dateObj), holidayMap, offDays);
@@ -437,8 +484,14 @@ function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
           let type = null;
           let isHolidayWork = false;
           if (mark === "●") {
-            type = "대체휴무(연차)";
-            isHolidayWork = true;
+            // 현장: 모든 휴무가 대체휴일 → 주말 포함 표시된 날을 전부 '휴무'로 등록
+            if (isField) type = "휴무";
+            else {
+              type = "대체휴무(연차)";
+              isHolidayWork = true;
+            }
+          } else if (mark === "경조") {
+            type = "경조휴무";
           } else if (mark === "★") {
             unrecognized.push({ name, day, mark });
             return;
@@ -471,6 +524,7 @@ function parseExcelWorkbook(workbook, existingMembers, holidayMap = {}) {
         dept: deptName,
         offDays: inferred,
         isNew: !existing,
+        filled: rowFilled, // 행이 비어 있으면(다른 점 파일에 같이 들어 있는 빈 행 등) 기존 일정을 건드리지 않는다
         ranges: ranges.map((r) => ({
           type: r.type,
           isHolidayWork: r.isHolidayWork,
@@ -744,6 +798,7 @@ function parseLeaveWorkbook(workbook) {
   const results = [];
   workbook.SheetNames.forEach((sheetName) => {
     const ws = workbook.Sheets[sheetName];
+    if (!ws) return;
     const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
     let title = "";
     let basis = "";
@@ -1633,26 +1688,45 @@ function WeekView({ currentDate, barItems, holidayMap, members, onAdd, onEditSch
   );
 }
 
-function FilterBar({ members, filterMembers, filterTypes, toggleMember, toggleType, resetFilters }) {
-  const hasFilter = filterMembers.size > 0 || filterTypes.size > 0;
+function FilterBar({ members, filterMembers, filterTypes, filterDept, selectDept, toggleMember, toggleType, resetFilters }) {
+  const hasFilter = filterMembers.size > 0 || filterTypes.size > 0 || !!filterDept;
+  const groups = groupByDept(members);
+  const shown = filterDept ? (groups.find((g) => g.dept === filterDept) || { members: [] }).members : members;
+  const chip = (active, color) =>
+    active ? { backgroundColor: color, color: "#fff", borderColor: color } : { backgroundColor: "#fff", color: "#374151", borderColor: "#E5E7EB" };
   return (
     <div className="bg-white border rounded-lg p-3 flex flex-wrap items-center gap-4" style={{ borderColor: "#EEF0F3" }}>
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-xs font-semibold mr-1" style={{ color: "#6B7280" }}>팀원</span>
-        {members.map((m) => {
-          const color = MEMBER_COLORS[hashColorIndex(m.id)];
-          const active = filterMembers.has(m.id);
-          return (
-            <button
-              key={m.id}
-              onClick={() => toggleMember(m.id)}
-              className="text-xs px-2 py-1 rounded-full font-medium border transition"
-              style={active ? { backgroundColor: color.bg, color: "#fff", borderColor: color.bg } : { backgroundColor: "#fff", color: "#374151", borderColor: "#E5E7EB" }}
-            >
-              {m.name}
+      <div className="flex flex-col gap-2 min-w-0">
+        {groups.length > 1 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-xs font-semibold mr-1" style={{ color: "#6B7280" }}>{ACTIVE_SITE.id === "field" ? "점" : "부서"}</span>
+            <button onClick={() => selectDept(null)} className="text-xs px-2.5 py-1 rounded-md font-semibold border transition" style={chip(!filterDept, "#374151")}>
+              전체
             </button>
-          );
-        })}
+            {groups.map((g) => (
+              <button key={g.dept} onClick={() => selectDept(g.dept)} className="text-xs px-2.5 py-1 rounded-md font-semibold border transition" style={chip(filterDept === g.dept, ACCENT)}>
+                {g.dept} <span style={{ opacity: 0.75, fontWeight: 400 }}>{g.members.length}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-xs font-semibold mr-1" style={{ color: "#6B7280" }}>{filterDept ? `${filterDept} 팀원` : "팀원"}</span>
+          {shown.map((m) => {
+            const color = MEMBER_COLORS[hashColorIndex(m.id)];
+            const active = filterMembers.has(m.id);
+            return (
+              <button
+                key={m.id}
+                onClick={() => toggleMember(m.id)}
+                className="text-xs px-2 py-1 rounded-full font-medium border transition"
+                style={chip(active, color.bg)}
+              >
+                {m.name}
+              </button>
+            );
+          })}
+        </div>
       </div>
       <div className="w-px self-stretch" style={{ backgroundColor: "#EEF0F3" }} />
       <div className="flex flex-wrap items-center gap-1.5">
@@ -2704,7 +2778,7 @@ function ExcelImportSection({ preview }) {
           {sheet.people.map((p) => (
             <p key={p.name} className="mb-1">
               <span className="font-semibold">{p.name}</span>
-              {p.title ? ` (${p.title})` : ""} — {p.ranges.length}건
+              {p.title ? ` (${p.title})` : ""} — {p.filled === false ? <span style={{ color: "#9CA3AF" }}>빈 칸(기존 일정 유지)</span> : `${p.ranges.length}건`}
             </p>
           ))}
         </div>
@@ -2928,10 +3002,14 @@ function ExcelExportModal({ open, onClose, members, schedules, holidayMap, defau
             </div>
             <p className="mt-1" style={{ color: "#9CA3AF" }}>고정 휴무 요일이 있는 인원(공장 등)은 그 요일에 ● 자동 표시, 공휴일은 휴무로 치지 않고 대휴발생·연차 시트에서는 빠져요.</p>
           </div>
+          {ACTIVE_SITE.id === "hq" ? (
           <label className="flex items-start gap-1.5 cursor-pointer">
-            <input type="checkbox" checked={autoWeekend} onChange={(e) => setAutoWeekend(e.target.checked)} className="mt-0.5" />
-            <span>주말·공휴일은 자동으로 ●(휴무) 표시 <span style={{ color: "#9CA3AF" }}>— '휴일근무'로 등록한 날은 빈칸(근무)으로 남겨요</span></span>
-          </label>
+              <input type="checkbox" checked={autoWeekend} onChange={(e) => setAutoWeekend(e.target.checked)} className="mt-0.5" />
+              <span>주말·공휴일은 자동으로 ●(휴무) 표시 <span style={{ color: "#9CA3AF" }}>— '휴일근무'로 등록한 날은 빈칸(근무)으로 남겨요</span></span>
+            </label>
+          ) : (
+            <p style={{ color: "#6B7280" }}>현장은 고정 휴일이 없어 주말·공휴일도 근무일로 보고, 등록된 휴무(●)만 표시해요.</p>
+          )}
           <p style={{ color: "#9CA3AF" }}>표시 기준: 휴무·대체휴무(연차) ●, 연차, 반차, 대체휴무(반차) ◐, 경조휴무 경조, 무급 ★. 외부/내부일정은 넣지 않아요. 대휴발생은 휴일근무 연차 1·반차 0.5로 합산해요.</p>
         </div>
         <div className="flex items-center justify-end gap-2 mt-5">
@@ -3115,6 +3193,7 @@ function App() {
   const [currentDate, setCurrentDate] = useState(new Date());
   const [view, setView] = useState("month");
   const [filterMembers, setFilterMembers] = useState(new Set());
+  const [filterDept, setFilterDept] = useState(null); // 점(부서) 필터: 선택하면 그 점 직원만 보인다
   const [filterTypes, setFilterTypes] = useState(new Set());
   const [modalOpen, setModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState(null);
@@ -3214,6 +3293,7 @@ function App() {
     }
     setFilterMembers(new Set());
     setFilterTypes(new Set());
+    setFilterDept(null);
     setSiteId(id);
   };
   useEffect(() => {
@@ -3399,8 +3479,29 @@ function App() {
   const goNext = () => setCurrentDate((d) => (view === "month" ? new Date(d.getFullYear(), d.getMonth() + 1, 1) : addDays(d, 7)));
   const goToday = () => setCurrentDate(new Date());
 
+  const deptMemberIds = (dept) => members.filter((m) => memberDept(m) === dept).map((m) => m.id);
+  // 점 버튼: 누르면 그 점 직원 전체만 보이고, 다시 누르면 해제
+  const selectDept = (dept) => {
+    if (!dept || dept === filterDept) {
+      setFilterDept(null);
+      setFilterMembers(new Set());
+      return;
+    }
+    setFilterDept(dept);
+    setFilterMembers(new Set(deptMemberIds(dept)));
+  };
+  // 이름 버튼: 점을 고른 상태에서 전원이 선택돼 있으면 그 사람만, 아니면 추가/빼기. 다 빠지면 점 전체로 되돌린다.
   const toggleMember = (id) =>
     setFilterMembers((prev) => {
+      if (filterDept) {
+        const all = deptMemberIds(filterDept);
+        const allOn = all.length > 0 && all.every((x) => prev.has(x)) && prev.size === all.length;
+        if (allOn) return new Set([id]);
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next.size === 0 ? new Set(all) : next;
+      }
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -3416,6 +3517,7 @@ function App() {
   const resetFilters = () => {
     setFilterMembers(new Set());
     setFilterTypes(new Set());
+    setFilterDept(null);
   };
 
   const openAddModal = (dateKey) => {
@@ -3648,14 +3750,28 @@ function App() {
       for (const file of files) {
         try {
           const buf = await file.arrayBuffer();
-          const wb = XLSX.read(buf, { type: "array" });
+          const wb = readWorkbookSafe(buf);
           const results = parseExcelWorkbook(wb, members, holidayMap);
           const leaveResults = parseLeaveWorkbook(wb);
           if (results.length === 0 && leaveResults.length === 0) {
             failed.push(file.name);
             continue;
           }
-          results.forEach((r) => scheduleByKey.set(r.batchKey, r));
+          results.forEach((r) => {
+            const prev = scheduleByKey.get(r.batchKey);
+            if (!prev) {
+              scheduleByKey.set(r.batchKey, { ...r, people: [...r.people], unrecognized: [...r.unrecognized] });
+              return;
+            }
+            // 같은 연·월·부서가 여러 파일에 있으면 사람별로 합친다(내용이 있는 행 우선, 둘 다 있으면 나중 파일)
+            r.people.forEach((p) => {
+              const i = prev.people.findIndex((x) => x.name === p.name);
+              if (i < 0) prev.people.push(p);
+              else if (p.filled || !prev.people[i].filled) prev.people[i] = p;
+            });
+            prev.unrecognized.push(...r.unrecognized);
+            prev.sheetName = prev.sheetName === r.sheetName ? prev.sheetName : `${prev.sheetName} 외`;
+          });
           leave.push(...leaveResults);
           used.push(file.name);
         } catch (err) {
@@ -3752,8 +3868,15 @@ function App() {
     nextMembers.forEach((mm) => {
       nameToId[mm.name] = mm.id;
     });
-    const batchKeys = preview.map((sh) => sh.batchKey);
-    const nextSchedules = baseSchedules.filter((sc) => !batchKeys.includes(sc.importBatch));
+    // 같은 배치(연·월·부서)로 예전에 가져온 일정 중, 이번에 내용이 있는 사람 것만 교체한다.
+    // 빈 행(다른 점 파일에 같이 들어 있는 빈 칸 등)인 사람의 기존 일정은 그대로 둔다.
+    const replace = new Set();
+    preview.forEach((sh) =>
+      sh.people.forEach((p) => {
+        if (p.filled !== false && nameToId[p.name]) replace.add(sh.batchKey + "|" + nameToId[p.name]);
+      })
+    );
+    const nextSchedules = baseSchedules.filter((sc) => !(sc.importBatch && replace.has(sc.importBatch + "|" + sc.memberId)));
     preview.forEach((sheet) => {
       sheet.people.forEach((person) => {
         const memberId = nameToId[person.name];
@@ -4006,7 +4129,7 @@ function App() {
           </div>
         )}
 
-        <FilterBar members={members} filterMembers={filterMembers} filterTypes={filterTypes} toggleMember={toggleMember} toggleType={toggleType} resetFilters={resetFilters} />
+        <FilterBar members={members} filterMembers={filterMembers} filterTypes={filterTypes} filterDept={filterDept} selectDept={selectDept} toggleMember={toggleMember} toggleType={toggleType} resetFilters={resetFilters} />
 
         {members.length === 0 && (
           <div className="text-xs px-4 py-3 rounded-lg border" style={{ backgroundColor: "#F0FDFA", borderColor: ACCENT_LIGHT, color: "#0F766E" }}>
