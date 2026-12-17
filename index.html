@@ -23,7 +23,7 @@
 <script>
 // ─── 앱 버전 / 새 버전 감지 ───
 // 배포마다 이 값과 저장소 루트의 version.txt를 같은 값으로 올려야 함 (한쪽만 바꾸면 새 버전 감지가 안 됨)
-const APP_BUILD = '26_12_17_01';
+const APP_BUILD = '26_12_17_02';
 function checkForNewVersion() {
   fetch('version.txt?t=' + Date.now(), { cache: 'no-store' })
     .then(function (r) { return r.ok ? r.text() : null; })
@@ -380,6 +380,10 @@ function memberOffDays(m) {
 }
 function hasFixedOff(m) {
   return memberOffDays(m).length > 0;
+}
+// 연차정산 제외 인원(팀원관리 잔여 표시·엑셀 연차 시트·연차 업로드에서 뺀다)
+function isLeaveExempt(m) {
+  return !!(m && m.leaveExempt);
 }
 // 부서별로 묶기. 부서 순서는 목록에 처음 나온 순서, 부서 안에서는 원래 순서 유지.
 function groupByDept(list) {
@@ -1252,7 +1256,7 @@ function mergeLeaveImportPure(baseMembers, preview) {
       const memberId = isLedger ? matches.byPerson.get(p) : (nextMembers.find((mm) => mm.name === resolved.get(p)) || {}).id;
       if (!memberId) return;
       nextMembers = nextMembers.map((mm) => {
-        if (mm.id !== memberId) return mm;
+        if (mm.id !== memberId || isLeaveExempt(mm)) return mm;
         const leaveMap = { ...(mm.leave || {}) };
         const prev = leaveMap[y] || null;
         const prevLedgerCut = prev ? Number(prev.ledgerCutoff) || 0 : 0;
@@ -1634,7 +1638,7 @@ function buildMonthRows(year, month, members, schedules, holidayMap, autoWeekend
 }
 // 연차(본사) 시트: 고정 휴무 인원(공장)은 넣지 않는다(원본 양식과 동일)
 function buildLeaveRows(year, members, schedules, holidayMap, refDate) {
-  return orderByDept(members.filter((m) => !hasFixedOff(m))).map((m) => {
+  return orderByDept(members.filter((m) => !hasFixedOff(m) && !isLeaveExempt(m))).map((m) => {
     const s = computeLeaveSummary(m, year, schedules, holidayMap, refDate);
     return {
       dept: memberDept(m),
@@ -2235,7 +2239,7 @@ function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYea
   };
   const startEdit = (m) => {
     setEditingId(m.id);
-    setEdit({ name: m.name, title: m.title || memberTitle(m), dept: memberDept(m), group: m.group || "", annualTotal: m.annualTotal, offDays: memberOffDays(m) });
+    setEdit({ name: m.name, title: m.title || memberTitle(m), dept: memberDept(m), group: m.group || "", annualTotal: m.annualTotal, offDays: memberOffDays(m), leaveExempt: isLeaveExempt(m) });
   };
   const saveEdit = () => {
     if (!edit.name.trim()) return;
@@ -2246,6 +2250,7 @@ function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYea
       group: edit.group.trim(),
       annualTotal: Number(edit.annualTotal) || 0,
       offDays: [...edit.offDays].sort((x, y) => x - y),
+      leaveExempt: !!edit.leaveExempt,
     });
     setEditingId(null);
   };
@@ -2305,6 +2310,10 @@ function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYea
                         );
                       })}
                     </div>
+                    <label className="flex items-center gap-1.5" style={{ color: "#6B7280" }}>
+                      <input type="checkbox" checked={!!edit.leaveExempt} onChange={(e) => setEdit({ ...edit, leaveExempt: e.target.checked })} />
+                      연차정산 제외 <span style={{ color: "#9CA3AF" }}>(잔여 표시·엑셀 연차 시트·연차 업로드에서 빼요)</span>
+                    </label>
                     <p style={{ color: "#9CA3AF" }}>고정 휴무 요일은 공장처럼 정해진 요일만 쉬는 인원만 체크하세요. 비워 두면 주말·공휴일 휴무로 봐요.</p>
                     <div className="flex items-center justify-end gap-2">
                       <button onClick={() => setEditingId(null)} style={{ color: "#9CA3AF" }}>취소</button>
@@ -2322,6 +2331,7 @@ function MemberManager({ members, onAdd, onUpdate, onDelete, leaveInfo, leaveYea
                     {m.group ? <span style={{ color: "#9CA3AF" }}>({m.group})</span> : null}
                     {hasFixedOff(m) ? <span style={{ color: "#0F766E" }}>{offDaysLabel(memberOffDays(m))}</span> : null}
                     {(() => {
+                      if (isLeaveExempt(m)) return <span style={{ color: "#9CA3AF" }}>(연차정산 제외)</span>;
                       const li = leaveInfo && leaveInfo[m.id];
                       if (!li || !li.hasBalance) return <span style={{ color: "#9CA3AF" }}>(연 {m.annualTotal}일)</span>;
                       const neg = li.remaining < 0;
@@ -3443,7 +3453,7 @@ function LeaveImportSection({ preview, members, pendingNames = [] }) {
         ledgers.forEach((sh) => sh.people.forEach((p) => sheetOf.set(p, sh.sheetName)));
         const rows = [...ledgerMatch.matched].sort((a, b) => memberDept(a.member).localeCompare(memberDept(b.member)) || a.member.name.localeCompare(b.member.name));
         const matchedIds = new Set(rows.map((x) => x.member.id));
-        const missing = ledgerMembers.filter((m) => !matchedIds.has(m.id) && !hasFixedOff(m));
+        const missing = ledgerMembers.filter((m) => !matchedIds.has(m.id) && !hasFixedOff(m) && !isLeaveExempt(m));
         return (
           <div className="border rounded p-3" style={{ borderColor: "#EEF0F3" }}>
             <p className="font-bold mb-1">
